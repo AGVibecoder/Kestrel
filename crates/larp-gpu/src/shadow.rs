@@ -3791,6 +3791,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         owned_upload_bufobj_diff(shadow, object, why);
         return;
     }
+    let notify_bytes = if shadow.readback.is_none() { shadow.len as usize } else { 0 };
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3799,6 +3800,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
+                if notify_bytes > 0 {
+                    crate::host::note_staged_copy_bytes(notify_bytes);
+                }
                 return;
             }
             Err(want) => {
@@ -3912,6 +3916,24 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         s.staging.taken(send.arena, number);
     }
     sends
+}
+
+/// Drains only non-readback uploads (which run on the copy queue), leaving
+/// readback uploads queued for the graphics queue at `Host::submit`.
+pub(crate) fn take_non_readback_sends(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+        return Vec::new();
+    }
+    let all = std::mem::take(&mut s.sends);
+    let (rb, up): (Vec<_>, Vec<_>) = all.into_iter().partition(|send| send.copy.readback().is_some());
+    for send in &up {
+        s.staging.taken(send.arena, number);
+    }
+    s.sends = rb;
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
+    up
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

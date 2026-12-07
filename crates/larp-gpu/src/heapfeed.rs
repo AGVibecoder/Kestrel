@@ -704,6 +704,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut at = address;
     let mut made: Option<Made> = None;
     let mut refused = false;
+    let mut total_kept = 0usize;
     let timed = stats_on();
     loop {
         let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -726,6 +727,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                     }
                 }
             }
+            total_kept += kept;
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
                 if !refused {
@@ -740,11 +742,19 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(HELD_US, t.elapsed().as_micros() as u64);
         }
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            if total_kept > 0 {
+                crate::host::note_staged_copy_bytes(total_kept);
+            }
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
+                if total_kept > 0 {
+                    crate::host::note_staged_copy_bytes(total_kept);
+                }
                 return;
             }
         }

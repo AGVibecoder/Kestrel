@@ -736,6 +736,73 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Deduplicates and coalesces redundant `D3D12_GLOBAL_BARRIER` entries within
+    /// a single `Barrier()` call (`LARP_OPT_BARRIER_DEDUP`). Because every title
+    /// buffer barrier becomes a global barrier, a single `BarrierX` call for N
+    /// buffers otherwise emits N duplicate global cache flushes to `amdxc64`.
+    fn coalesce_globals(&mut self) {
+        if self.kept.len() <= 1 || !crate::perf_flags::opt_barrier_dedup() {
+            return;
+        }
+        #[inline]
+        fn covers_sync(a: u32, b: u32) -> bool {
+            a == SYNC_ALL || (a & b) == b
+        }
+        #[inline]
+        fn covers_access(a: u32, b: u32) -> bool {
+            a == ACCESS_COMMON || (b != ACCESS_COMMON && (a & b) == b)
+        }
+        #[inline]
+        fn subsumes(a: Global, b: Global) -> bool {
+            covers_sync(a.sync[0], b.sync[0])
+                && covers_sync(a.sync[1], b.sync[1])
+                && covers_access(a.access[0], b.access[0])
+                && covers_access(a.access[1], b.access[1])
+        }
+        // Pass 1: merge entries with identical sync masks when combined access is valid,
+        // and drop any entry already subsumed by an earlier kept entry.
+        let mut out_len = 0usize;
+        for i in 0..self.kept.len() {
+            let g = self.kept[i];
+            let mut handled = false;
+            for j in 0..out_len {
+                let prev = self.kept[j];
+                if subsumes(prev, g) {
+                    handled = true;
+                    break;
+                }
+                if subsumes(g, prev) {
+                    self.kept[j] = g;
+                    handled = true;
+                    break;
+                }
+                if prev.sync == g.sync {
+                    let a0 = if prev.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        prev.access[0] | g.access[0]
+                    };
+                    let a1 = if prev.access[1] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON {
+                        ACCESS_COMMON
+                    } else {
+                        prev.access[1] | g.access[1]
+                    };
+                    let merged = Global { sync: prev.sync, access: [a0, a1] };
+                    if merged.global_takes() {
+                        self.kept[j] = merged;
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                self.kept[out_len] = g;
+                out_len += 1;
+            }
+        }
+        self.kept.truncate(out_len);
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1024,6 +1091,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

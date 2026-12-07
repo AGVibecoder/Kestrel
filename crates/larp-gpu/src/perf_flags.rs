@@ -113,3 +113,56 @@ pub(crate) fn opt_bufobj_diff() -> bool {
         "dirty-chunk diffing for GPU-read-only buffer object uploads",
     )
 }
+
+#[inline]
+pub(crate) fn opt_early_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_EARLY_COPY",
+        "single-pass early copy-queue kick at submission start",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_pre_copy() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_PRE_COPY",
+        "async pre-submission copy-queue kick when staged uploads reach threshold",
+    )
+}
+
+#[inline]
+pub(crate) fn pre_copy_threshold() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let kb = std::env::var("LARP_OPT_PRE_COPY_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096);
+        tracing::info!(kb, "perf: pre-copy threshold KiB (LARP_OPT_PRE_COPY_KB)");
+        kb.saturating_mul(1024)
+    })
+}
+
+#[inline]
+pub(crate) fn opt_draw_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_DRAW_FAST",
+        "deduped descriptor seqlock reads, cached static layout shape, and PSO keep fast path",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_barrier_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_BARRIER_DEDUP",
+        "deduplicate and coalesce redundant D3D12_GLOBAL_BARRIERs per BarrierX call",
+    )
+}

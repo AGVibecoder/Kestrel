@@ -517,13 +517,6 @@ impl Context {
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
-        let all_uav = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-            },
-        };
         // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
         // resources that live at least as long as the list (the context's, kept by the caller until its lists have
         // run; the caller's inputs and pictures, likewise).
@@ -534,10 +527,6 @@ impl Context {
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-            };
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                dispatch_nobarrier(pass, table, c, size);
-                list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
@@ -550,20 +539,48 @@ impl Context {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch_nobarrier(CLEAR, table, &c, f.render);
+                    if k == 0 {
+                        list.ResourceBarrier(&[
+                            uav_barrier(&self.dilated),
+                            uav_barrier(&self.keys),
+                            uav_barrier(&self.levels[0]),
+                        ]);
+                    } else {
+                        list.ResourceBarrier(&[
+                            uav_barrier(&self.keys),
+                            uav_barrier(&self.levels[0]),
+                        ]);
+                    }
+                    dispatch_nobarrier(KEYS, table, &c, f.render);
+                    list.ResourceBarrier(&[uav_barrier(&self.keys)]);
+                    dispatch_nobarrier(SCATTER, table, &c, f.render);
+                    list.ResourceBarrier(&[uav_barrier(&self.levels[0])]);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch_nobarrier(DOWN, table, &c, self.level_size[l + 1]);
+                        list.ResourceBarrier(&[uav_barrier(&self.levels[l + 1])]);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch_nobarrier(UP, table, &c, self.level_size[l]);
+                        list.ResourceBarrier(&[uav_barrier(&self.levels[l])]);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                dispatch_nobarrier(RESOLVE, table, &c, f.size);
+                if !show_b && k + 1 < tables.len() {
+                    // Wait for RESOLVE to finish reading keys/lvl[0] before next frame's CLEAR overwrites them.
+                    list.ResourceBarrier(&[
+                        uav_barrier(&self.keys),
+                        uav_barrier(&self.levels[0]),
+                    ]);
+                }
+            }
+            // Ensure outputs are flushed before caller reads/presents them (or interface pass runs).
+            let out_barriers: Vec<D3D12_RESOURCE_BARRIER> = f.outputs[..tables.len()].iter().map(uav_barrier).collect();
+            if !out_barriers.is_empty() {
+                list.ResourceBarrier(&out_barriers);
             }
             // This frame becomes the frame before: batch all 6 transitions into 2 barrier calls.
             list.ResourceBarrier(&[
@@ -657,18 +674,12 @@ pub(crate) fn interface(
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
-    let all_uav = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    };
+    let out_barriers: Vec<D3D12_RESOURCE_BARRIER> = outputs.iter().map(uav_barrier).collect();
     // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
     // caller's resources live until the list has run.
     unsafe {
         // (the generator's writes to the frames finished before they are read here)
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&out_barriers);
         list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
         list.SetComputeRootSignature(&shared.root);
         list.SetPipelineState(&shared.pipelines[INTERFACE]);
@@ -677,7 +688,21 @@ pub(crate) fn interface(
             list.SetComputeRootDescriptorTable(1, table);
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
-        list.ResourceBarrier(std::slice::from_ref(&all_uav));
+        list.ResourceBarrier(&out_barriers);
     }
     Ok(())
+}
+
+#[inline]
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
 }

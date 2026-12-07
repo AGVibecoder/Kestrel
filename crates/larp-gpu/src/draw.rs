@@ -328,6 +328,10 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// Per-list direct-mapped cache of PSO pointers already passed to `HostList::keep_pair`,
+    /// avoiding repeated `HostList::deferred` mutex locks on hot draw loops.
+    kept_list_id: u64,
+    kept_psos: [usize; 32],
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -2063,6 +2067,8 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            kept_list_id,
+            kept_psos,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2123,6 +2129,8 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        *kept_list_id = 0;
+        *kept_psos = [0; 32];
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2972,13 +2980,27 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        let pso_raw = p.pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep_pair(&p.pso, &p.root);
+            if crate::perf_flags::opt_draw_fast() {
+                let lid = list.id();
+                if self.kept_list_id != lid {
+                    self.kept_list_id = lid;
+                    self.kept_psos = [0; 32];
+                }
+                let slot = (pso_raw >> 6) & 31;
+                if self.kept_psos[slot] != pso_raw {
+                    list.keep_pair(&p.pso, &p.root);
+                    self.kept_psos[slot] = pso_raw;
+                }
+            } else {
+                list.keep_pair(&p.pso, &p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -5295,12 +5317,30 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let fast_draw = crate::perf_flags::opt_draw_fast();
+            let (count, from_before) = if fast_draw && from_before && !built.before.is_empty() {
+                // SAFETY: `layout` is immutable static title metadata (`tablefill::entries`),
+                // identical to the previous build (`built.layout == layout`).
+                let c = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+                if c == built.count {
+                    built.entries.extend(built.before.iter().map(|&e| e & SHAPE));
+                    (c, true)
+                } else {
+                    let c = tablefill::entries(described, &mut built.entries)?;
+                    let same = c == built.count
+                        && built.entries.len() == built.before.len()
+                        && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                    (c, same)
+                }
+            } else {
+                let c = tablefill::entries(described, &mut built.entries)?;
+                let same = from_before
+                    && c == built.count
+                    && built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                (c, same)
+            };
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -5363,13 +5403,36 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
-                    Some(word) => {
-                        built.bytes.push(k);
-                        Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                let entry = if fast_draw {
+                    let t_slot = title(k);
+                    let staged = t_slot.and_then(|_| crate::descriptor::staged_record(handle(k)));
+                    match staged.as_ref().and_then(|r| bytes_word_from(list, host, r)) {
+                        Some(word) => {
+                            built.bytes.push(k);
+                            Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        }
+                        None => self.list_entry_with_record(
+                            list,
+                            t_slot,
+                            host,
+                            heap_key,
+                            staged_here,
+                            handle(k),
+                            entry_kind(e),
+                            reads.has(k),
+                            kept,
+                            Some(staged),
+                        )?,
                     }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                } else {
+                    match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                        Some(word) => {
+                            built.bytes.push(k);
+                            Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                        }
+                        None => {
+                            self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        }
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -5733,6 +5796,23 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        self.list_entry_with_record(list, title, host, heap_key, staged_here, handle, kind, read, kept, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_entry_with_record(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+        pre_record: Option<Option<crate::descriptor::Record>>,
+    ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5760,7 +5840,10 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = match pre_record {
+            Some(r) => r,
+            None => crate::descriptor::staged_record(handle),
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6865,7 +6948,12 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// is a view like any other.
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_from(list, host, &r)
+}
+
+#[inline]
+fn bytes_word_from(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
