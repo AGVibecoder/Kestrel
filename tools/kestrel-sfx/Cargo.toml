@@ -1,0 +1,13 @@
+[package]
+name = "kestrel-sfx"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

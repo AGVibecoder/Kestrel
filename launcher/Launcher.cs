@@ -1,0 +1,3060 @@
+// Leonida AMD Launcher: a first-run setup, a play page and a settings page.
+// Every choice is saved to launcher-settings.ini (the same keys the earlier
+// launcher wrote, so old settings carry over) as soon as it changes.
+// Built with the .NET Framework's csc (C# 5): no string interpolation, no ?.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Shell;
+using Path = System.Windows.Shapes.Path;
+using WinForms = System.Windows.Forms;
+
+namespace GameLauncher
+{
+    internal static class Brand
+    {
+        public const string Name = "Leonida AMD";
+        public const string Exe = "kestrel.exe";
+        public const string TitleExe = "game_scarlett_master.exe";
+        public const string Repo = "AGVibecoder/Kestrel";
+        public const string Version = "v1.0";
+        public const string AssetName = "Kestrel-Devbuild-Portable.exe";
+    }
+
+    public class Program
+    {
+        [STAThread]
+        public static void Main()
+        {
+            var app = new Application();
+            app.ShutdownMode = ShutdownMode.OnMainWindowClose;
+            app.Run(new LauncherWindow());
+        }
+    }
+
+    internal enum Kind { Choice, Toggle, Text, Folder }
+
+    internal class Choice
+    {
+        public readonly string Label;
+        public readonly string Value;
+        public Choice(string label, string value) { Label = label; Value = value; }
+    }
+
+    // One setting: its ini key, what the user reads, and its choices.
+    internal class Opt
+    {
+        public string Key;
+        public string Label;
+        public string Help;
+        public Kind Kind;
+        public Choice[] Choices;
+        public string Default;
+    }
+
+    internal static class Opts
+    {
+        // Left to the in-game menu: no variable is passed for it.
+        public const string InGame = "In-game (F10)";
+        public static readonly Dictionary<string, Opt> ByKey = new Dictionary<string, Opt>();
+
+        private static Choice C(string label, string value) { return new Choice(label, value); }
+        private static Choice C(string both) { return new Choice(both, both); }
+        private static Choice G() { return new Choice("Set in game", InGame); }
+
+        private static void Add(string key, string label, Kind kind, string def, string help, params Choice[] choices)
+        {
+            ByKey[key] = new Opt { Key = key, Label = label, Kind = kind, Default = def, Help = help, Choices = choices };
+        }
+
+        private static void Toggle(string key, string label, bool def, string help)
+        {
+            Add(key, label, Kind.Toggle, def ? "1" : "0", help, C("Off", "0"), C("On", "1"));
+        }
+
+        public static Opt Get(string key) { return ByKey[key]; }
+
+        static Opts()
+        {
+            // Game
+            Add("game_dir", "Game files / exe", Kind.Folder, "",
+                "Pick " + Brand.TitleExe + " directly or choose the folder holding your unpacked game files.");
+            Add("console", "Console profile", Kind.Choice, "Xbox Series X",
+                "Which console the game believes it runs on. Series S uses lighter settings in the game itself.",
+                C("Series X", "Xbox Series X"), C("Series S", "Xbox Series S"));
+            Toggle("skip_intro", "Skip intro videos", true, "Starts straight at the title screen.");
+
+            // Display
+            Add("resolution", "Resolution", Kind.Choice, "Title Default",
+                "The size the game renders and shows. Sizes that are not 16:9 get a wider view (Hor+), not a stretched picture. 5120x2160 and 5120x1440 are heavier than 4K.",
+                C("Game default", "Title Default"), C("1280 x 720", "1280x720"), C("1664 x 936", "1664x936"),
+                C("1920 x 1080", "1920x1080"), C("1920 x 1200", "1920x1200"), C("2560 x 1080", "2560x1080"),
+                C("2560 x 1440", "2560x1440"), C("2560 x 1600", "2560x1600"), C("3440 x 1440", "3440x1440"),
+                C("3840 x 1600", "3840x1600"), C("3840 x 2160", "3840x2160"), C("5120 x 1440", "5120x1440"),
+                C("5120 x 2160", "5120x2160"));
+            Add("display_mode", "Display mode", Kind.Choice, "borderless",
+                "Borderless is a window the size of the screen: quick to alt-tab out of.",
+                C("Borderless", "borderless"), C("Fullscreen", "fullscreen"), C("Windowed", "windowed"));
+            Add("fps", "Frame rate cap", Kind.Choice, "60",
+                "The game's own frame rate target. Off uncaps the frame rate (uses the engine's 240 fps ceiling).",
+                C("Off", "off"), C("120 fps", "120"), C("60 fps", "60"), C("40 fps", "40"), C("30 fps", "30"));
+            Toggle("vsync", "V-Sync", false, "No tearing; caps the frame rate at the screen's refresh rate.");
+            Toggle("hor_plus", "Ultrawide view (Hor+)", true, "A wider field of view at 21:9, 32:9 and 16:10 instead of black bars or stretching.");
+            Toggle("hdr", "HDR", false, "HDR10 output. Turn on only with an HDR screen and HDR on in Windows.");
+
+            // Graphics
+            Add("upscaler", "Upscaler", Kind.Choice, InGame,
+                "AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
+                G(), C("AMD FSR", "fsr"), C("Off", "off"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
+            Add("upscaler_mode", "Upscaler quality", Kind.Choice, InGame,
+                "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
+                G(), C("Native", "native"), C("Ultra quality", "ultra quality"), C("Quality", "quality"),
+                C("Balanced", "balanced"), C("Performance", "performance"), C("Ultra performance", "ultra performance"));
+            Add("sharpening", "Sharpening", Kind.Choice, InGame, "How much the upscaled picture is sharpened.",
+                G(), C("Off", "off"), C("0.1"), C("0.2"), C("0.3"), C("0.4"), C("0.5"), C("0.6"), C("0.7"), C("0.8"), C("0.9"), C("1"));
+            Add("frame_generation", "Frame generation", Kind.Choice, InGame,
+                "Frames made between real ones, for a smoother picture. Needs an upscaler on (FSR at native is fine).",
+                G(), C("Off", "off"), C("2x"), C("3x"), C("4x"));
+            Add("frame_generator", "Frame generator", Kind.Choice, InGame,
+                "AMD FSR makes one frame between two real ones (2x). The built-in generator goes up to 4x on any card, with more artefacts on fast turns.",
+                G(), C("AMD FSR", "fsr"), C("Built-in (up to 4x)", "mvfg"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "ditto"));
+            Toggle("hudless_fg", "Keep the HUD sharp", true, "Generated frames leave the HUD out, so it does not smear.");
+            Add("texture_detail", "Texture detail", Kind.Choice, InGame,
+                "Coarser streamed textures save video memory: each level down takes about 3/4 off the nearest textures.",
+                G(), C("Full", "full"), C("One level down", "1 level down"), C("Two levels down", "2 levels down"));
+            Add("exposure", "Brightness (EV)", Kind.Choice, InGame, "Shifts the picture's exposure.",
+                G(), C("-1.0"), C("-0.75"), C("-0.5"), C("-0.25"), C("0.0"), C("+0.25"), C("+0.5"), C("+0.75"), C("+1.0"));
+            Add("neural", "Neural rendering", Kind.Choice, InGame,
+                "DLSS 5 neural rendering over the upscaled picture, on AMD through the dlss5nr runtime. The number is the network's share of the picture's size: lower is faster. Needs an upscaler on.",
+                G(), C("Off", "off"), C("0.25"), C("0.33"), C("0.5"), C("0.75"), C("1"));
+            Add("neural_card", "Neural rendering for", Kind.Choice, "amd",
+                "Which version of DLSS 5 neural rendering is used. AMD: the dlss5nr port for Radeon cards. NVIDIA: a placeholder, not supported yet, so neural rendering stays off. The normal DLSS upscaler for NVIDIA cards is under Upscaler.",
+                C("AMD", "amd"), C("NVIDIA (not ready yet)", "nvidia"));
+            Add("neural_sync", "Neural sync", Kind.Choice, InGame,
+                "Every frame waits for the neural network, so nothing trails behind what moves. Costs frame rate: a lower neural resolution or the small network brings it back up.",
+                G(), C("On", "on"), C("Off", "off"));
+            Add("neural_style", "Neural style", Kind.Choice, InGame, "The look of the neural rendering.",
+                G(), C("Default", "default"), C("Natural", "natural"), C("Cinematic", "cinematic"));
+            Add("neural_strength", "Neural detail strength", Kind.Choice, InGame, "How strongly the network's detail is laid over the picture (1 = its own).",
+                G(), C("0.25"), C("0.5"), C("0.75"), C("1"), C("1.25"), C("1.5"), C("2"));
+            Add("neural_preset", "Neural network size", Kind.Choice, InGame, "Large: more detail, slower refreshes. Small: faster refreshes.",
+                G(), C("Default", "default"), C("Large", "large"), C("Small", "small"));
+            Add("neural_follow", "Neural follows motion", Kind.Choice, InGame, "Between refreshes the result follows the scene's motion (off: it trails behind moving things).",
+                G(), C("On", "on"), C("Off", "off"));
+
+            // Performance
+            Add("pipeline_mode", "Shader compiling", Kind.Choice, "compile-all",
+                "Compile all: every shader pipeline is built at the start and kept in memory (a longer first start, up to ~12 GB of RAM): no shader hitches in play. " +
+                "Used first: builds the ones you have played with, so AMD's shader cache keeps them. Standard: each is loaded when first used.",
+                C("Standard", "default"), C("Used first", "used-first"), C("Compile all", "compile-all"));
+            Add("preload_threads", "Compile threads", Kind.Choice, "high",
+                "How many CPU threads build shaders at the start.",
+                C("High", "high"), C("Max", "max"), C("Medium", "medium"), C("Low", "low"));
+            Toggle("pipeline_wait", "Anti-hitch shader wait", false, "Waits up to 8 ms for a shader being built instead of a longer stall.");
+            Add("stream_budget", "Stream budget (MB)", Kind.Text, "default", "Memory for streamed assets; \"default\" lets the game choose.");
+            Add("lod_scale", "Object detail distance", Kind.Choice, InGame, "How far detailed models are drawn (1 = game default). Lower means fewer draws; pop-in comes closer.",
+                G(), C("0.25"), C("0.5"), C("0.75"), C("0.85"), C("1"), C("1.5"), C("2"), C("4"));
+            Add("small_cull", "Small object cull", Kind.Choice, InGame, "Objects smaller than this are not drawn (1 = game default). Higher means fewer draws.",
+                G(), C("0"), C("0.5"), C("1"), C("1.35"), C("2"), C("4"));
+            Add("grass", "Grass distance", Kind.Choice, InGame, "How far grass detail reaches (1 = game default).",
+                G(), C("0.25"), C("0.5"), C("0.75"), C("1"), C("1.5"), C("2"), C("4"));
+            Add("trees", "Tree quality", Kind.Choice, InGame, "Quality of trees.",
+                G(), C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
+            Add("vehicle_bias", "Vehicle detail bias", Kind.Choice, InGame, "Higher: lower-detail car models sooner. Helps in traffic and chases.",
+                G(), C("-1"), C("-0.5"), C("0"), C("0.5"), C("1"), C("1.5"), C("2"));
+            Add("vehicle_hd", "High-detail vehicles", Kind.Choice, InGame, "How many cars may be in full detail at once.",
+                G(), C("0"), C("1"), C("2"), C("3"), C("4"), C("6"), C("8"));
+            Add("vehicle_tex", "Vehicle textures", Kind.Choice, InGame, "Highest texture quality of cars.",
+                G(), C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
+            Add("particles", "Particle quality", Kind.Choice, InGame, "Smoke, sparks, police lights, explosions.",
+                G(), C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
+
+            // Controls
+            Add("controls", "Input", Kind.Choice, "auto", "Which input the game listens to.",
+                C("Automatic", "auto"), C("Mouse and keyboard", "mnk"), C("Controller", "pad"));
+            Add("prompts", "Button prompts", Kind.Choice, "auto", "Which buttons the game shows.",
+                C("Automatic", "auto"), C("Keyboard", "keys"), C("Xbox", "xbox"), C("PlayStation", "playstation"));
+            Toggle("direct_mouse", "Direct mouse camera", true, "The camera follows the mouse 1:1, with no stick smoothing.");
+            Add("mouse_sens", "Mouse sensitivity", Kind.Text, "0.0015", "Camera turn per mouse count for the direct mouse camera.");
+            Toggle("first_person", "Start in first person", false, "F7 switches in game.");
+            Toggle("kb_driving", "Keyboard driving", false, "W and S for gas and brake.");
+            Toggle("ds_triggers", "DualSense adaptive triggers", true, "Trigger resistance on a PlayStation 5 controller.");
+
+            // Advanced
+            Add("fsr_dir", "FSR folder", Kind.Folder, "", "Folder with the FSR runtime DLLs (amd_fidelityfx_*.dll). Empty: bin\\fsr.");
+            Add("dlss_dir", "DLSS folder (NVIDIA)", Kind.Folder, "", "Folder with NVIDIA's DLSS upscaler and frame generation DLLs, for GeForce RTX cards. Empty: bin\\dlss.");
+            Add("neural_dir", "Neural rendering folder (AMD)", Kind.Folder, "", "Folder of the dlss5nr runtime (dlss5nr_runtime.dll) or the package above it. Empty: bin\\dlss5nr.");
+            Add("neural_dir_nvidia", "Neural rendering folder (NVIDIA)", Kind.Folder, "", "Placeholder: not supported yet. For NVIDIA's own DLSS 5 files later on. Empty: bin\\dlss5-nvidia.");
+            Toggle("diag_log", "Diagnostic log", false, "Writes logs\\diag-*.log: one line a second and every hitch.");
+            Toggle("diag_frames", "Diagnostic log: every frame", false, "A line for every frame in the diagnostic log.");
+            Toggle("cpu_profile", "CPU profile", false, "Writes where CPU time goes into the diagnostic log every 30 seconds. Costs a few % of one core.");
+            Add("overrides", "Extra launch variables", Kind.Text, "", "KEY=VALUE; KEY2=VALUE2. Applied last, so they win over everything above.");
+        }
+    }
+
+    internal static class Pal
+    {
+        public static readonly SolidColorBrush Bg = B("#09090C");
+        public static readonly SolidColorBrush Rail = B("#0E0E12");
+        public static readonly SolidColorBrush Panel = B("#131318");
+        public static readonly SolidColorBrush RowHover = B("#1A1A21");
+        public static readonly SolidColorBrush Line = B("#23232B");
+        public static readonly SolidColorBrush Input = B("#0C0C10");
+        public static readonly SolidColorBrush Text = B("#F4F4F5");
+        public static readonly SolidColorBrush Muted = B("#A1A1AA");
+        public static readonly SolidColorBrush Dim = B("#6B6B76");
+        public static readonly SolidColorBrush Red = B("#E8304A");
+        public static readonly SolidColorBrush RedHover = B("#F4475F");
+        public static readonly SolidColorBrush RedDown = B("#C21F37");
+        public static readonly SolidColorBrush Amber = B("#F5B544");
+        public static readonly SolidColorBrush Green = B("#4ADE80");
+        public static readonly FontFamily Ui = new FontFamily("Segoe UI");
+        public static readonly FontFamily Heavy = new FontFamily("Segoe UI Black");
+        public static readonly FontFamily Semi = new FontFamily("Segoe UI Semibold");
+
+        public static SolidColorBrush B(string hex)
+        {
+            var b = (SolidColorBrush)new BrushConverter().ConvertFrom(hex);
+            b.Freeze();
+            return b;
+        }
+
+        public static Color Col(string hex) { return (Color)ColorConverter.ConvertFromString(hex); }
+    }
+
+    public class LauncherWindow : Window
+    {
+        [DllImport("dwmapi.dll", PreserveSig = true)]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        private readonly string _appDir;
+        private readonly string _binDir;
+        private readonly string _appExe;
+        private readonly string _settingsIni;
+        private readonly string _gameDirTxt;
+        private readonly string _optionsIni;
+        private readonly string _controlsIni;
+        private readonly string _logFile;
+
+        // Every setting's value by key (the ini's other keys kept as read).
+        private readonly Dictionary<string, string> _s = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _logLock = new object();
+
+        private Process _running;
+        private volatile bool _buildingCache;
+
+        private Grid _content;
+        private readonly List<Border> _navItems = new List<Border>();
+        private string _page = "play";
+        private string _settingsTab = "game";
+        private int _setupStep;
+
+        // Play page parts that change while the game runs.
+        private Border _playButton;
+        private TextBlock _playLabel;
+        private TextBlock _status;
+        private TextBlock _logTail;
+        private string _statusText = "Ready";
+        private Brush _statusBrush = Pal.Green;
+        private string _logTailText = "";
+
+        // Settings page: the description of the setting under the mouse.
+        private TextBlock _helpTitle;
+        private TextBlock _helpText;
+
+        // GitHub auto-updater state.
+        private TextBlock _updateLink;
+        private TextBlock _versionBadge;
+        private string _localVersion;
+        private string _latestTag;
+        private string _latestUrl;
+        private bool _updateChecking;
+        private bool _updateDownloading;
+
+        public LauncherWindow()
+        {
+            _appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            _binDir = System.IO.Path.Combine(_appDir, "bin");
+            _appExe = System.IO.Path.Combine(_binDir, Brand.Exe);
+            _settingsIni = System.IO.Path.Combine(_appDir, "launcher-settings.ini");
+            _gameDirTxt = System.IO.Path.Combine(_appDir, "game-dir.txt");
+            _optionsIni = System.IO.Path.Combine(_appDir, "options.ini");
+            _controlsIni = System.IO.Path.Combine(_appDir, "controls.ini");
+            _logFile = System.IO.Path.Combine(_appDir, "logs", "play.log");
+            _localVersion = ReadLocalVersion();
+
+            Title = Brand.Name;
+            Width = 1180;
+            Height = 720;
+            ResizeMode = ResizeMode.CanMinimize;
+            WindowStyle = WindowStyle.None;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            Background = Pal.Bg;
+            Foreground = Pal.Text;
+            FontFamily = Pal.Ui;
+            FontSize = 13;
+            UseLayoutRounding = true;
+            TextOptions.SetTextFormattingMode(this, TextFormattingMode.Display);
+            WindowChrome.SetWindowChrome(this, new WindowChrome
+            {
+                CaptionHeight = 40,
+                ResizeBorderThickness = new Thickness(0),
+                GlassFrameThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(0),
+                UseAeroCaptionButtons = false
+            });
+
+            string ico = System.IO.Path.Combine(_appDir, "launcher.ico");
+            if (File.Exists(ico))
+            {
+                try { Icon = new BitmapImage(new Uri(ico, UriKind.Absolute)); } catch { }
+            }
+
+            ApplyStyles();
+            LoadSettings();
+            Content = BuildShell();
+            Show(Get("setup_done") == "1" ? "play" : "setup");
+
+            SourceInitialized += delegate { DarkFrame(); };
+            Closing += delegate { SaveSettings(); };
+
+            CleanupPendingUpdateDir();
+            CheckForUpdatesAsync(false);
+        }
+
+        // ---------------------------------------------------------------- settings store
+
+        private string Get(string key)
+        {
+            string v;
+            if (_s.TryGetValue(key, out v)) return v;
+            Opt o;
+            return Opts.ByKey.TryGetValue(key, out o) ? o.Default : "";
+        }
+
+        private void Set(string key, string value)
+        {
+            _s[key] = value;
+            SaveSettings();
+        }
+
+        // A stored value as one of the option's own (the earlier launcher stored
+        // some as their whole label, "compile-all (all at start, kept in RAM)").
+        private static string Normalize(Opt o, string v)
+        {
+            if (o.Choices == null || o.Choices.Length == 0) return v;
+            string t = (v ?? "").Trim();
+            string head = t;
+            int p = t.IndexOf(" (", StringComparison.Ordinal);
+            if (p > 0 && t != Opts.InGame) head = t.Substring(0, p);
+            foreach (var c in o.Choices)
+            {
+                if (string.Equals(c.Value, t, StringComparison.OrdinalIgnoreCase)) return c.Value;
+                if (string.Equals(c.Value, head, StringComparison.OrdinalIgnoreCase)) return c.Value;
+                if (string.Equals(c.Label, t, StringComparison.OrdinalIgnoreCase)) return c.Value;
+            }
+            return o.Default;
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                if (File.Exists(_gameDirTxt))
+                {
+                    var lines = File.ReadAllLines(_gameDirTxt);
+                    if (lines.Length > 0 && !string.IsNullOrWhiteSpace(lines[0])) _s["game_dir"] = lines[0].Trim();
+                }
+                if (File.Exists(_settingsIni))
+                {
+                    foreach (var raw in File.ReadAllLines(_settingsIni))
+                    {
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim().ToLowerInvariant();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k == "keep_pipelines") { if (v == "1") _s["pipeline_mode"] = "compile-all"; continue; }
+                        if (k == "game_dir") continue;
+                        Opt o;
+                        _s[k] = Opts.ByKey.TryGetValue(k, out o) ? Normalize(o, v) : v;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                string gameDir = Get("game_dir").Trim().Trim('"');
+                if (gameDir.Length > 0)
+                    File.WriteAllText(_gameDirTxt, gameDir + Environment.NewLine, new UTF8Encoding(false));
+
+                string budget = Get("stream_budget").Trim();
+                if (budget.Length == 0) budget = "default";
+                string fpsOpt = Get("fps");
+                if (string.Equals(fpsOpt, "off", StringComparison.OrdinalIgnoreCase)) fpsOpt = "240";
+                File.WriteAllText(_optionsIni,
+                    "; Managed by the launcher" + Environment.NewLine +
+                    "frame_rate = " + fpsOpt + Environment.NewLine +
+                    "stream_budget = " + budget + Environment.NewLine, new UTF8Encoding(false));
+
+                var keys = new List<string>();
+                foreach (var k in Opts.ByKey.Keys) if (k != "game_dir") keys.Add(k);
+                foreach (var k in _s.Keys) if (k != "game_dir" && !keys.Contains(k)) keys.Add(k);
+                var sb = new StringBuilder();
+                sb.AppendLine("; " + Brand.Name + " launcher settings (saved on every change)");
+                foreach (var k in keys) sb.AppendLine(k + " = " + Get(k));
+                File.WriteAllText(_settingsIni, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ---------------------------------------------------------------- window shell
+
+        private void DarkFrame()
+        {
+            try
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                int on = 1;
+                DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int));
+            }
+            catch { }
+        }
+
+        private void ApplyStyles()
+        {
+            Resources[SystemColors.WindowBrushKey] = Pal.Input;
+            Resources[SystemColors.WindowTextBrushKey] = Pal.Text;
+            Resources[SystemColors.HighlightBrushKey] = Pal.Red;
+            Resources[SystemColors.HighlightTextBrushKey] = Brushes.White;
+            Resources[SystemColors.ControlBrushKey] = Pal.Panel;
+            Resources[SystemColors.ControlTextBrushKey] = Pal.Text;
+            Resources[typeof(ScrollBar)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ScrollBar'>
+  <Setter Property='Width' Value='6'/>
+  <Setter Property='MinWidth' Value='6'/>
+  <Setter Property='Template'>
+    <Setter.Value>
+      <ControlTemplate TargetType='ScrollBar'>
+        <Track Name='PART_Track' IsDirectionReversed='True'>
+          <Track.Thumb>
+            <Thumb>
+              <Thumb.Template>
+                <ControlTemplate TargetType='Thumb'>
+                  <Border Background='#3A3A44' CornerRadius='3'/>
+                </ControlTemplate>
+              </Thumb.Template>
+            </Thumb>
+          </Track.Thumb>
+        </Track>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>");
+        }
+
+        private UIElement BuildShell()
+        {
+            var root = new Grid();
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(236) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            root.Children.Add(BuildRail());
+
+            _content = new Grid { ClipToBounds = true };
+            Grid.SetColumn(_content, 1);
+            root.Children.Add(_content);
+
+            var caption = WindowButtons();
+            Grid.SetColumn(caption, 1);
+            root.Children.Add(caption);
+            return root;
+        }
+
+        private UIElement WindowButtons()
+        {
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            Panel.SetZIndex(row, 50);
+            row.Children.Add(CaptionButton("M 0,5 L 10,5", false, delegate { WindowState = WindowState.Minimized; }));
+            row.Children.Add(CaptionButton("M 0,0 L 10,10 M 10,0 L 0,10", true, delegate { Close(); }));
+            return row;
+        }
+
+        private UIElement CaptionButton(string glyph, bool close, MouseButtonEventHandler click)
+        {
+            var b = new Border { Width = 46, Height = 36, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+            b.Child = new Path
+            {
+                Data = Geometry.Parse(glyph),
+                Stroke = Pal.Muted,
+                StrokeThickness = 1.2,
+                Width = 10,
+                Height = 10,
+                Stretch = Stretch.None,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            WindowChrome.SetIsHitTestVisibleInChrome(b, true);
+            b.MouseEnter += delegate { b.Background = close ? Pal.Red : Pal.RowHover; };
+            b.MouseLeave += delegate { b.Background = Brushes.Transparent; };
+            b.MouseLeftButtonUp += click;
+            return b;
+        }
+
+        private UIElement BuildRail()
+        {
+            var rail = new Grid { Background = Pal.Rail };
+            rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rail.Children.Add(new Border
+            {
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(0, 0, 1, 0),
+                IsHitTestVisible = false
+            });
+            Grid.SetRowSpan((UIElement)rail.Children[0], 3);
+
+            var brand = new StackPanel { Margin = new Thickness(26, 30, 20, 34) };
+            var logo = LogoImage(112);
+            logo.HorizontalAlignment = HorizontalAlignment.Left;
+            brand.Children.Add(logo);
+            rail.Children.Add(brand);
+
+            var nav = new StackPanel();
+            nav.Children.Add(NavItem("play", "Play"));
+            nav.Children.Add(NavItem("settings", "Settings"));
+            nav.Children.Add(NavItem("setup", "Setup"));
+            Grid.SetRow(nav, 1);
+            rail.Children.Add(nav);
+
+            var foot = new StackPanel { Margin = new Thickness(28, 0, 20, 22) };
+            foot.Children.Add(RailLink("Install folder", delegate { OpenExplorer(_appDir); }));
+            foot.Children.Add(RailLink("Play log", delegate { OpenLog(); }));
+            foot.Children.Add(RailLink("Zip logs for a report", delegate { RunZipLogs(); }));
+            foot.Children.Add(RailLink("Edit controls.ini", delegate { OpenInEditor(_controlsIni); }));
+
+            _updateLink = new TextBlock
+            {
+                Text = "Check for updates",
+                FontSize = 12.5,
+                Foreground = Pal.Muted,
+                Margin = new Thickness(0, 6, 0, 3),
+                Cursor = Cursors.Hand,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            _updateLink.MouseEnter += delegate
+            {
+                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Text;
+            };
+            _updateLink.MouseLeave += delegate
+            {
+                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Muted;
+            };
+            _updateLink.MouseLeftButtonUp += delegate { OnUpdateLinkClicked(); };
+            foot.Children.Add(_updateLink);
+
+            foot.Children.Add(new Border { Height = 1, Background = Pal.Line, Margin = new Thickness(0, 12, 0, 12) });
+            foot.Children.Add(new TextBlock { Text = "Built on an AMD system", FontSize = 11.5, Foreground = Pal.Muted });
+            _versionBadge = new TextBlock { Text = _localVersion + " · " + BuildBadge(), FontSize = 11, Foreground = Pal.Dim, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+            foot.Children.Add(_versionBadge);
+            Grid.SetRow(foot, 2);
+            rail.Children.Add(foot);
+            return rail;
+        }
+
+        private Border NavItem(string page, string label)
+        {
+            var text = new TextBlock
+            {
+                Text = label,
+                FontFamily = Pal.Semi,
+                FontSize = 17,
+                Foreground = Pal.Muted,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var bar = new Border { Width = 3, Background = Pal.Red, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Hidden };
+            var g = new Grid();
+            g.Children.Add(bar);
+            text.Margin = new Thickness(26, 0, 0, 0);
+            g.Children.Add(text);
+            var b = new Border { Height = 46, Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = g, Tag = page };
+            b.MouseEnter += delegate { if (_page != page) text.Foreground = Pal.Text; };
+            b.MouseLeave += delegate { if (_page != page) text.Foreground = Pal.Muted; };
+            b.MouseLeftButtonUp += delegate { Show(page); };
+            _navItems.Add(b);
+            return b;
+        }
+
+        private UIElement RailLink(string label, MouseButtonEventHandler click)
+        {
+            var t = new TextBlock { Text = label, FontSize = 12.5, Foreground = Pal.Muted, Margin = new Thickness(0, 3, 0, 3), Cursor = Cursors.Hand };
+            t.MouseEnter += delegate { t.Foreground = Pal.Text; };
+            t.MouseLeave += delegate { t.Foreground = Pal.Muted; };
+            t.MouseLeftButtonUp += click;
+            return t;
+        }
+
+        private void Show(string page)
+        {
+            _page = page;
+            foreach (var n in _navItems)
+            {
+                bool on = (string)n.Tag == page;
+                var g = (Grid)n.Child;
+                ((Border)g.Children[0]).Visibility = on ? Visibility.Visible : Visibility.Hidden;
+                ((TextBlock)g.Children[1]).Foreground = on ? Pal.Text : Pal.Muted;
+                n.Background = on ? Pal.Panel : Brushes.Transparent;
+            }
+            _content.Children.Clear();
+            _playButton = null;
+            if (page == "play") _content.Children.Add(BuildPlay());
+            else if (page == "settings") _content.Children.Add(BuildSettings());
+            else { _setupStep = 0; _content.Children.Add(BuildSetup()); }
+        }
+
+        // ---------------------------------------------------------------- art
+
+        private Image LogoImage(double size)
+        {
+            var img = new Image { Width = size, Height = size };
+            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+            try
+            {
+                var s = typeof(LauncherWindow).Assembly.GetManifestResourceStream("logo.png");
+                if (s != null)
+                {
+                    var bmp = new BitmapImage();
+                    bmp.BeginInit();
+                    bmp.StreamSource = s;
+                    bmp.CacheOption = BitmapCacheOption.OnLoad;
+                    bmp.EndInit();
+                    bmp.Freeze();
+                    img.Source = bmp;
+                }
+            }
+            catch { }
+            return img;
+        }
+
+        // A sunset over the sea with palms, drawn: the logo's colours.
+        private UIElement Sunset()
+        {
+            var art = new Grid { ClipToBounds = true };
+            art.RowDefinitions.Add(new RowDefinition { Height = new GridLength(70, GridUnitType.Star) });
+            art.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30, GridUnitType.Star) });
+
+            var sky = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            sky.GradientStops.Add(new GradientStop(Pal.Col("#0D0517"), 0));
+            sky.GradientStops.Add(new GradientStop(Pal.Col("#3A0B30"), 0.38));
+            sky.GradientStops.Add(new GradientStop(Pal.Col("#9C1B45"), 0.72));
+            sky.GradientStops.Add(new GradientStop(Pal.Col("#F0573F"), 1));
+            art.Children.Add(new Border { Background = sky });
+
+            var sea = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            sea.GradientStops.Add(new GradientStop(Pal.Col("#2A0A22"), 0));
+            sea.GradientStops.Add(new GradientStop(Pal.Col("#0A0610"), 1));
+            var seaBox = new Border { Background = sea };
+            Grid.SetRow(seaBox, 1);
+            art.Children.Add(seaBox);
+
+            // The sun, cut by bands towards the horizon.
+            var sunFill = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FFD66E"), 0));
+            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FF8A3D"), 0.5));
+            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FF3D6E"), 1));
+            var bands = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            double[] cuts = { 0.56, 0.585, 0.64, 0.67, 0.72, 0.76, 0.80, 0.85, 0.88, 0.94 };
+            bands.GradientStops.Add(new GradientStop(Colors.Black, 0));
+            for (int i = 0; i < cuts.Length; i++)
+            {
+                Color from = i % 2 == 0 ? Colors.Black : Colors.Transparent;
+                Color to = i % 2 == 0 ? Colors.Transparent : Colors.Black;
+                bands.GradientStops.Add(new GradientStop(from, cuts[i]));
+                bands.GradientStops.Add(new GradientStop(to, cuts[i]));
+            }
+            var sun = new Ellipse
+            {
+                Width = 330,
+                Height = 330,
+                Fill = sunFill,
+                OpacityMask = bands,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 130, -92)
+            };
+            art.Children.Add(new Grid { ClipToBounds = true, Children = { sun } });
+
+            // Its light on the water.
+            var glints = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 180, 0) };
+            double[] widths = { 230, 190, 150, 120, 90, 64, 40 };
+            foreach (double w in widths)
+                glints.Children.Add(new Border
+                {
+                    Width = w,
+                    Height = 3,
+                    Margin = new Thickness(0, 0, (230 - w) / 2, 9),
+                    Background = Pal.B("#FF7A45"),
+                    Opacity = 0.35,
+                    HorizontalAlignment = HorizontalAlignment.Right
+                });
+            Grid.SetRow(glints, 1);
+            art.Children.Add(glints);
+
+            var horizon = new Border { Height = 1, Background = Pal.B("#FF9A5C"), Opacity = 0.5, VerticalAlignment = VerticalAlignment.Top };
+            Grid.SetRow(horizon, 1);
+            art.Children.Add(horizon);
+
+            var palms = new Canvas { IsHitTestVisible = false };
+            Grid.SetRowSpan(palms, 2);
+            AddPalm(palms, 1.75, 10, true);
+            art.Children.Add(palms);
+            return art;
+        }
+
+        private const string PalmData =
+            "F1 M -7,0 C -3,-80 9,-170 34,-250 L 43,-248 C 20,-170 9,-80 7,0 Z " +
+            "M 38,-250 C 80,-275 130,-262 168,-218 C 128,-248 84,-254 40,-243 Z " +
+            "M 38,-250 C -4,-276 -56,-266 -92,-222 C -52,-250 -6,-256 36,-243 Z " +
+            "M 38,-250 C 62,-300 104,-318 142,-306 C 100,-300 70,-284 42,-246 Z " +
+            "M 38,-250 C 16,-300 -24,-320 -62,-310 C -20,-302 10,-286 34,-246 Z " +
+            "M 38,-250 C 72,-240 106,-206 120,-158 C 98,-200 70,-228 38,-243 Z " +
+            "M 38,-250 C 4,-238 -28,-204 -42,-154 C -20,-198 6,-226 38,-243 Z";
+
+        private void AddPalm(Canvas canvas, double scale, double fromRight, bool mirror)
+        {
+            var palm = new Path { Data = Geometry.Parse(PalmData), Fill = Pal.B("#07040B") };
+            var t = new TransformGroup();
+            t.Children.Add(new ScaleTransform(mirror ? -scale : scale, scale));
+            palm.RenderTransform = t;
+            canvas.Loaded += delegate
+            {
+                Canvas.SetLeft(palm, canvas.ActualWidth - fromRight - 60 * scale);
+                Canvas.SetTop(palm, canvas.ActualHeight + 4);
+            };
+            canvas.Children.Add(palm);
+        }
+
+        // ---------------------------------------------------------------- play page
+
+        private UIElement BuildPlay()
+        {
+            var page = new Grid();
+            page.Children.Add(Sunset());
+
+            var shade = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(235, 9, 9, 12), 0));
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(110, 9, 9, 12), 0.36));
+            shade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 9, 9, 12), 0.58));
+            page.Children.Add(new Border { Background = shade });
+            var floor = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
+            floor.GradientStops.Add(new GradientStop(Color.FromArgb(0, 9, 9, 12), 0.7));
+            floor.GradientStops.Add(new GradientStop(Color.FromArgb(240, 9, 9, 12), 1));
+            page.Children.Add(new Border { Background = floor });
+
+            var body = new Grid { Margin = new Thickness(56, 0, 56, 44) };
+            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var title = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 26) };
+            title.Children.Add(Slant(new TextBlock
+            {
+                Text = "LEONIDA",
+                FontFamily = Pal.Heavy,
+                FontStyle = FontStyles.Italic,
+                FontSize = 86,
+                Foreground = Pal.Text,
+                Margin = new Thickness(-4, 0, 0, -10)
+            }));
+            title.Children.Add(Slant(new TextBlock
+            {
+                Text = "AMD",
+                FontFamily = Pal.Heavy,
+                FontStyle = FontStyles.Italic,
+                FontSize = 30,
+                Foreground = Pal.Red,
+                Margin = new Thickness(2, 0, 0, 0)
+            }));
+            body.Children.Add(title);
+
+            var summary = new WrapPanel { Margin = new Thickness(0, 0, 0, 28) };
+            foreach (var pair in Summary())
+                summary.Children.Add(Chip(pair[0], pair[1]));
+            Grid.SetRow(summary, 1);
+            body.Children.Add(summary);
+
+            var actions = new StackPanel { Orientation = Orientation.Horizontal };
+            _playButton = PlayButton();
+            actions.Children.Add(_playButton);
+            var cache = TextButton("Build shader cache", delegate { Launch(true); });
+            cache.Margin = new Thickness(28, 0, 0, 0);
+            cache.VerticalAlignment = VerticalAlignment.Center;
+            cache.ToolTip = "One time, and after a driver update: builds every known shader so AMD's driver caches them, then closes by itself.";
+            actions.Children.Add(cache);
+            Grid.SetRow(actions, 2);
+            body.Children.Add(actions);
+
+            var statusRow = new StackPanel { Margin = new Thickness(2, 20, 0, 0) };
+            _status = new TextBlock { FontFamily = Pal.Semi, FontSize = 12.5 };
+            _logTail = new TextBlock { FontSize = 11.5, Foreground = Pal.Dim, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 3, 0, 0) };
+            statusRow.Children.Add(_status);
+            statusRow.Children.Add(_logTail);
+            Grid.SetRow(statusRow, 3);
+            body.Children.Add(statusRow);
+            page.Children.Add(body);
+
+            ShowStatus(_statusText, _statusBrush);
+            _logTail.Text = _logTailText;
+            RefreshPlayButton();
+            if (!GameFolderOk())
+                ShowStatus(File.Exists(_appExe) ? "Choose the game folder in Settings > Game" : "bin\\" + Brand.Exe + " is missing", Pal.Amber);
+            return page;
+        }
+
+        private List<string[]> Summary()
+        {
+            var list = new List<string[]>();
+            list.Add(new[] { "Resolution", Label("resolution") });
+            list.Add(new[] { "Display", Label("display_mode") });
+            string up = Get("upscaler");
+            list.Add(new[] { "Upscaler", up == Opts.InGame ? "Set in game" : Label("upscaler") + (up == "off" ? "" : "  " + Label("upscaler_mode")) });
+            list.Add(new[] { "Frame gen", Label("frame_generation") });
+            list.Add(new[] { "Shaders", Label("pipeline_mode") });
+            return list;
+        }
+
+        private string Label(string key)
+        {
+            var o = Opts.Get(key);
+            string v = Get(key);
+            foreach (var c in o.Choices) if (c.Value == v) return c.Label;
+            return v;
+        }
+
+        private UIElement Chip(string name, string value)
+        {
+            var sp = new StackPanel { Margin = new Thickness(0, 0, 30, 0) };
+            sp.Children.Add(new TextBlock { Text = name, FontSize = 11.5, Foreground = Pal.Muted });
+            sp.Children.Add(new TextBlock { Text = value, FontFamily = Pal.Semi, FontSize = 15, Foreground = Pal.Text, Margin = new Thickness(0, 1, 0, 0) });
+            return sp;
+        }
+
+        // The play button: a slanted block, like the logo's italic L.
+        private Border PlayButton()
+        {
+            _playLabel = new TextBlock
+            {
+                Text = "PLAY",
+                FontFamily = Pal.Heavy,
+                FontStyle = FontStyles.Italic,
+                FontSize = 24,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                RenderTransform = new SkewTransform(2, 0),
+                RenderTransformOrigin = new Point(0.5, 0.5)
+            };
+            var b = new Border
+            {
+                Width = 250,
+                Height = 62,
+                Background = Pal.Red,
+                Cursor = Cursors.Hand,
+                Child = _playLabel,
+                RenderTransform = new SkewTransform(-12, 0),
+                RenderTransformOrigin = new Point(0.5, 0.5)
+            };
+            b.MouseEnter += delegate { if (b.IsEnabled) b.Background = Pal.RedHover; };
+            b.MouseLeave += delegate { if (b.IsEnabled) b.Background = Pal.Red; };
+            b.MouseLeftButtonDown += delegate { if (b.IsEnabled) b.Background = Pal.RedDown; };
+            b.MouseLeftButtonUp += delegate { if (b.IsEnabled) { b.Background = Pal.RedHover; Launch(false); } };
+            return b;
+        }
+
+        private void RefreshPlayButton()
+        {
+            if (_playButton == null) return;
+            bool running = _running != null;
+            _playButton.IsEnabled = !running;
+            _playButton.Background = running ? Pal.Panel : Pal.Red;
+            _playButton.Cursor = running ? Cursors.Arrow : Cursors.Hand;
+            _playLabel.Text = running ? (_buildingCache ? "BUILDING" : "RUNNING") : "PLAY";
+            _playLabel.Foreground = running ? Pal.Muted : Brushes.White;
+        }
+
+        private void ShowStatus(string text, Brush brush)
+        {
+            _statusText = text;
+            _statusBrush = brush;
+            if (_status != null) { _status.Text = text; _status.Foreground = brush; }
+        }
+
+        private TextBlock TextButton(string label, MouseButtonEventHandler click)
+        {
+            var t = new TextBlock
+            {
+                Text = label,
+                FontFamily = Pal.Semi,
+                FontSize = 13.5,
+                Foreground = Pal.Muted,
+                Cursor = Cursors.Hand,
+                TextDecorations = null
+            };
+            t.MouseEnter += delegate { t.Foreground = Pal.Text; t.TextDecorations = TextDecorations.Underline; };
+            t.MouseLeave += delegate { t.Foreground = Pal.Muted; t.TextDecorations = null; };
+            t.MouseLeftButtonUp += click;
+            return t;
+        }
+
+        // ---------------------------------------------------------------- settings page
+
+        private static readonly string[][] Tabs =
+        {
+            new[] { "game", "Game" }, new[] { "display", "Display" }, new[] { "graphics", "Graphics" },
+            new[] { "performance", "Performance" }, new[] { "controls", "Controls" },
+            new[] { "dependencies", "Dependencies" }, new[] { "advanced", "Advanced" }
+        };
+
+        private static string[] TabKeys(string tab)
+        {
+            switch (tab)
+            {
+                case "game": return new[] { "game_dir", "console", "skip_intro" };
+                case "display": return new[] { "resolution", "display_mode", "fps", "vsync", "hor_plus", "hdr" };
+                case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
+                                                "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
+                case "performance": return new[] { "pipeline_mode", "preload_threads", "pipeline_wait", "stream_budget",
+                                                   "lod_scale", "small_cull", "grass", "trees", "vehicle_bias", "vehicle_hd", "vehicle_tex", "particles" };
+                case "controls": return new[] { "controls", "prompts", "direct_mouse", "mouse_sens", "first_person", "kb_driving", "ds_triggers" };
+                default: return new[] { "fsr_dir", "dlss_dir", "neural_dir", "neural_dir_nvidia", "diag_log", "diag_frames", "cpu_profile", "overrides" };
+            }
+        }
+
+        // Group headings inside a tab, before the key they precede.
+        private static string GroupBefore(string key)
+        {
+            switch (key)
+            {
+                case "neural": return "Neural rendering";
+                case "lod_scale": return "World detail (less CPU work in busy scenes)";
+                case "upscaler": return "Upscaling and frame generation";
+                case "pipeline_mode": return "Shaders";
+                case "fsr_dir": return "Runtime folders";
+                case "diag_log": return "Diagnostics";
+                default: return null;
+            }
+        }
+
+        private UIElement BuildSettings()
+        {
+            var page = new Grid { Background = Pal.Bg };
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            page.Children.Add(Slant(new TextBlock
+            {
+                Text = "Settings",
+                FontFamily = Pal.Heavy,
+                FontStyle = FontStyles.Italic,
+                FontSize = 34,
+                Margin = new Thickness(48, 36, 0, 14)
+            }));
+
+            var tabs = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(48, 0, 48, 0) };
+            foreach (var t in Tabs) tabs.Children.Add(TabHeader(t[0], t[1]));
+            var tabRow = new Border { BorderBrush = Pal.Line, BorderThickness = new Thickness(0, 0, 0, 1), Child = tabs };
+            Grid.SetRow(tabRow, 1);
+            page.Children.Add(tabRow);
+
+            var list = new StackPanel { Margin = new Thickness(48, 14, 40, 20) };
+            if (_settingsTab == "dependencies")
+            {
+                BuildDependenciesList(list);
+            }
+            else
+            {
+                if (_settingsTab == "graphics" || _settingsTab == "performance")
+                    list.Children.Add(PresetSwitcherBar());
+                foreach (string key in TabKeys(_settingsTab))
+                {
+                    string group = GroupBefore(key);
+                    if (group != null) list.Children.Add(GroupHeading(group));
+                    list.Children.Add(SettingRow(Opts.Get(key), false));
+                }
+                if (_settingsTab == "graphics") list.Children.Add(WarningsBlock());
+                if (_settingsTab == "game") list.Children.Add(FolderCheck());
+            }
+            var scroll = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 8, 0) };
+            Grid.SetRow(scroll, 2);
+            page.Children.Add(scroll);
+
+            var help = new StackPanel { Margin = new Thickness(48, 14, 48, 22) };
+            _helpTitle = new TextBlock { FontFamily = Pal.Semi, FontSize = 13.5, Foreground = Pal.Text };
+            _helpText = new TextBlock { FontSize = 12.5, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), MinHeight = 36 };
+            help.Children.Add(_helpTitle);
+            help.Children.Add(_helpText);
+            var helpBox = new Border { Background = Pal.Rail, BorderBrush = Pal.Line, BorderThickness = new Thickness(0, 1, 0, 0), Child = help };
+            Grid.SetRow(helpBox, 3);
+            page.Children.Add(helpBox);
+            ShowHelp(null);
+            return page;
+        }
+
+        private UIElement TabHeader(string tab, string label)
+        {
+            bool on = tab == _settingsTab;
+            var text = new TextBlock
+            {
+                Text = label,
+                FontFamily = Pal.Semi,
+                FontSize = 14,
+                Foreground = on ? Pal.Text : Pal.Muted,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            var sp = new StackPanel { Margin = new Thickness(0, 0, 26, 0), Cursor = Cursors.Hand, Background = Brushes.Transparent };
+            sp.Children.Add(text);
+            sp.Children.Add(new Border { Height = 3, Background = on ? Pal.Red : Brushes.Transparent, Margin = new Thickness(0, 0, 0, -1) });
+            sp.MouseEnter += delegate { if (!on) text.Foreground = Pal.Text; };
+            sp.MouseLeave += delegate { if (!on) text.Foreground = Pal.Muted; };
+            sp.MouseLeftButtonUp += delegate { _settingsTab = tab; Show("settings"); };
+            return sp;
+        }
+
+        private UIElement GroupHeading(string text)
+        {
+            return new TextBlock
+            {
+                Text = text,
+                FontFamily = Pal.Semi,
+                FontSize = 12.5,
+                Foreground = Pal.Red,
+                Margin = new Thickness(14, 22, 0, 6)
+            };
+        }
+
+        private void ShowHelp(Opt o)
+        {
+            if (_helpTitle == null) return;
+            if (o == null && _settingsTab == "dependencies")
+            {
+                _helpTitle.Text = "Dependency check";
+                _helpText.Text = "Point at any item to see what it does and where it belongs. Required items must be present to launch the game.";
+                return;
+            }
+            _helpTitle.Text = o == null ? "Saved as you go" : o.Label;
+            _helpText.Text = o == null ? "Point at a setting to read what it does. Every change is saved right away and used at the next Play." : o.Help;
+        }
+
+        private void ShowHelpText(string title, string text)
+        {
+            if (_helpTitle == null) return;
+            _helpTitle.Text = title;
+            _helpText.Text = text;
+        }
+
+        // ---------------------------------------------------------------- dependencies tab
+
+        private class DepItem
+        {
+            public string Group;
+            public string Name;
+            public bool Required;
+            public bool Recommended;
+            public bool Ok;
+            public string Detail;
+            public string Help;
+            public string ActionLabel;
+            public Action OnAction;
+        }
+
+        private static string FormatMb(long bytes)
+        {
+            if (bytes >= 1024 * 1024) return (bytes / (1024.0 * 1024.0)).ToString("0.0") + " MB";
+            return Math.Max(1, bytes / 1024) + " KB";
+        }
+
+        private static string FindFileUpTo2(string root, string fileName)
+        {
+            if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return null;
+            string direct = System.IO.Path.Combine(root, fileName);
+            if (File.Exists(direct)) return direct;
+            try
+            {
+                foreach (string d1 in Directory.GetDirectories(root))
+                {
+                    string p1 = System.IO.Path.Combine(d1, fileName);
+                    if (File.Exists(p1)) return p1;
+                    foreach (string d2 in Directory.GetDirectories(d1))
+                    {
+                        string p2 = System.IO.Path.Combine(d2, fileName);
+                        if (File.Exists(p2)) return p2;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private void OpenDirOrParent(string dir)
+        {
+            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) { OpenExplorer(dir); return; }
+            if (Directory.Exists(_binDir)) { OpenExplorer(_binDir); return; }
+            OpenExplorer(_appDir);
+        }
+
+        private List<DepItem> CheckDependencies()
+        {
+            var items = new List<DepItem>();
+            string gameDir = Get("game_dir").Trim().Trim('"');
+            bool hasGameDir = gameDir.Length > 0 && Directory.Exists(gameDir);
+
+            // Required runtime
+            bool exeOk = File.Exists(_appExe);
+            items.Add(new DepItem
+            {
+                Group = "Core runtime (required)",
+                Name = "Compatibility layer (" + Brand.Exe + ")",
+                Required = true,
+                Ok = exeOk,
+                Detail = exeOk ? "Found in bin\\ (" + FormatMb(new FileInfo(_appExe).Length) + ")" : "Missing: bin\\" + Brand.Exe,
+                Help = "The core executable that loads and translates the Xbox Series title on Windows. Must live in the bin\\ folder beside this launcher.",
+                ActionLabel = "Open bin\\",
+                OnAction = delegate { OpenDirOrParent(_binDir); }
+            });
+
+            string d3dDir = System.IO.Path.Combine(_binDir, "D3D12");
+            string d3dCore = System.IO.Path.Combine(d3dDir, "D3D12Core.dll");
+            string d3dDbg = System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll");
+            bool d3dOk = File.Exists(d3dCore);
+            items.Add(new DepItem
+            {
+                Group = "Core runtime (required)",
+                Name = "Direct3D 12 Agility SDK",
+                Required = true,
+                Ok = d3dOk,
+                Detail = d3dOk
+                    ? "D3D12Core.dll found" + (File.Exists(d3dDbg) ? " (debug layer included)" : "")
+                    : "Missing: bin\\D3D12\\D3D12Core.dll",
+                Help = "Provides the modern D3D12 features (Enhanced Barriers, GPU Upload Heaps, byte-offset buffer views) required by the GPU layer.",
+                ActionLabel = "Open folder",
+                OnAction = delegate { OpenDirOrParent(d3dDir); }
+            });
+
+            string srDir = System.IO.Path.Combine(_binDir, "shader-replace");
+            int dxilCount = 0;
+            if (Directory.Exists(srDir))
+            {
+                try { dxilCount = Directory.GetFiles(srDir, "*.dxil").Length; } catch { }
+            }
+            bool srOk = dxilCount > 0;
+            items.Add(new DepItem
+            {
+                Group = "Core runtime (required)",
+                Name = "Replacement shaders (shader-replace)",
+                Required = true,
+                Ok = srOk,
+                Detail = srOk ? dxilCount + " DXIL shaders found in bin\\shader-replace\\" : "Missing or empty: bin\\shader-replace\\",
+                Help = "Pre-patched DXIL shaders required by the compatibility layer. Without this folder the game refuses to start.",
+                ActionLabel = "Open folder",
+                OnAction = delegate { OpenDirOrParent(srDir); }
+            });
+
+            string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            string[] vcDlls = { "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll" };
+            var vcMissing = new List<string>();
+            bool vcInBin = true;
+            foreach (string dll in vcDlls)
+            {
+                bool inBin = File.Exists(System.IO.Path.Combine(_binDir, dll));
+                bool inSys = File.Exists(System.IO.Path.Combine(sys32, dll));
+                if (!inBin) vcInBin = false;
+                if (!inBin && !inSys) vcMissing.Add(dll);
+            }
+            bool vcOk = vcMissing.Count == 0;
+            items.Add(new DepItem
+            {
+                Group = "Core runtime (required)",
+                Name = "Visual C++ Runtime (x64)",
+                Required = true,
+                Ok = vcOk,
+                Detail = vcOk
+                    ? (vcInBin ? "Bundled in bin\\ (all 3 DLLs present)" : "Available from Windows System32")
+                    : "Missing: " + string.Join(", ", vcMissing.ToArray()),
+                Help = "Microsoft Visual C++ 2015-2022 Redistributable (x64) DLLs (vcruntime140, vcruntime140_1, msvcp140). Bundled in bin\\ for portable use.",
+                ActionLabel = "Open bin\\",
+                OnAction = delegate { OpenDirOrParent(_binDir); }
+            });
+
+            // Game files
+            string titleExe = hasGameDir ? System.IO.Path.Combine(gameDir, Brand.TitleExe) : "";
+            bool titleOk = hasGameDir && File.Exists(titleExe);
+            items.Add(new DepItem
+            {
+                Group = "Game files (required)",
+                Name = "Game executable (" + Brand.TitleExe + ")",
+                Required = true,
+                Ok = titleOk,
+                Detail = titleOk ? "Found in game folder" : (hasGameDir ? "Not found in " + gameDir : "Game folder not set yet"),
+                Help = "Your own unpacked Xbox Series copy of the game. Choose its folder in Settings > Game or Setup.",
+                ActionLabel = hasGameDir ? "Open folder" : "Set folder",
+                OnAction = delegate
+                {
+                    if (hasGameDir) OpenExplorer(gameDir);
+                    else { _settingsTab = "game"; Show("settings"); }
+                }
+            });
+
+            string ttdbPath = hasGameDir ? System.IO.Path.Combine(gameDir, "data", "ttdb", "graphics", "ttdb_graphics.ttpf") : "";
+            bool ttdbOk = hasGameDir && File.Exists(ttdbPath);
+            items.Add(new DepItem
+            {
+                Group = "Game files (required)",
+                Name = "Graphics texture DB (ttdb_graphics.ttpf)",
+                Required = true,
+                Ok = ttdbOk,
+                Detail = ttdbOk
+                    ? "Found (" + FormatMb(new FileInfo(ttdbPath).Length) + ")"
+                    : (hasGameDir ? "Missing: data\\ttdb\\graphics\\ttdb_graphics.ttpf" : "Set the game folder first"),
+                Help = "Required texture database file. If this file is missing from a repack, the game crashes with code -2147483645 right after the title screen.",
+                ActionLabel = hasGameDir ? "Open folder" : "Set folder",
+                OnAction = delegate
+                {
+                    if (hasGameDir) OpenDirOrParent(System.IO.Path.Combine(gameDir, "data", "ttdb", "graphics"));
+                    else { _settingsTab = "game"; Show("settings"); }
+                }
+            });
+
+            string appdataPath = hasGameDir ? System.IO.Path.Combine(gameDir, "appdata0.rpf") : "";
+            bool appdataOk = hasGameDir && File.Exists(appdataPath);
+            items.Add(new DepItem
+            {
+                Group = "Game files (required)",
+                Name = "Base archive (appdata0.rpf)",
+                Required = true,
+                Ok = appdataOk,
+                Detail = appdataOk
+                    ? "Found (" + FormatMb(new FileInfo(appdataPath).Length) + ")"
+                    : (hasGameDir ? "Missing: appdata0.rpf next to " + Brand.TitleExe : "Set the game folder first"),
+                Help = "Must sit in the exact same folder as " + Brand.TitleExe + ". If missing or renamed, the game crashes at Frame 0.",
+                ActionLabel = hasGameDir ? "Open folder" : "Set folder",
+                OnAction = delegate
+                {
+                    if (hasGameDir) OpenExplorer(gameDir);
+                    else { _settingsTab = "game"; Show("settings"); }
+                }
+            });
+
+            // Upscalers & optional runtimes
+            string fsrDir = FolderOr("fsr_dir", "fsr");
+            bool fsrLoader = File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_loader_dx12.dll"));
+            bool fsrUp = File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_upscaler_dx12.dll"));
+            bool fsrFg = File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_framegeneration_dx12.dll"));
+            bool fsrOk = fsrLoader && fsrUp;
+            items.Add(new DepItem
+            {
+                Group = "Upscalers and optional runtimes",
+                Name = "AMD FidelityFX FSR",
+                Required = false,
+                Recommended = true,
+                Ok = fsrOk,
+                Detail = fsrOk
+                    ? "Loader + Upscaler" + (fsrFg ? " + Frame Gen" : "") + " found"
+                    : "Missing amd_fidelityfx_loader_dx12.dll / upscaler DLL in " + fsrDir,
+                Help = "Recommended for AMD GPUs (used by the Recommended preset). Put AMD FidelityFX DX12 DLLs in bin\\fsr\\ or pick a custom folder in Settings > Advanced.",
+                ActionLabel = "Open folder",
+                OnAction = delegate { OpenDirOrParent(fsrDir); }
+            });
+
+            string dlssDir = FolderOr("dlss_dir", "dlss");
+            bool dlssSr = File.Exists(System.IO.Path.Combine(dlssDir, "nvngx_dlss.dll"));
+            bool dlssFg = File.Exists(System.IO.Path.Combine(dlssDir, "nvngx_dlssg.dll"));
+            items.Add(new DepItem
+            {
+                Group = "Upscalers and optional runtimes",
+                Name = "NVIDIA DLSS (RTX cards)",
+                Required = false,
+                Ok = dlssSr,
+                Detail = dlssSr
+                    ? "DLSS" + (dlssFg ? " + Frame Gen" : "") + " found"
+                    : "Not installed (only needed for NVIDIA GeForce RTX GPUs)",
+                Help = "Optional. Only used on NVIDIA GeForce RTX cards (nvngx_dlss.dll, nvngx_dlssg.dll in bin\\dlss\\). AMD GPUs do not need this.",
+                ActionLabel = "Open folder",
+                OnAction = delegate { OpenDirOrParent(dlssDir); }
+            });
+
+            string nrDir = FolderOr("neural_dir", "dlss5nr");
+            string nrDll = FindFileUpTo2(nrDir, "dlss5nr_runtime.dll");
+            bool nrOk = nrDll != null;
+            items.Add(new DepItem
+            {
+                Group = "Upscalers and optional runtimes",
+                Name = "Neural rendering runtime (dlss5nr)",
+                Required = false,
+                Ok = nrOk,
+                Detail = nrOk
+                    ? "dlss5nr_runtime.dll found"
+                    : "Not found in " + nrDir + " (optional, only if Neural rendering is on)",
+                Help = "Optional AMD DLSS 5 neural rendering runtime (dlss5nr_runtime.dll). Only needed if you enable Neural rendering in Graphics.",
+                ActionLabel = "Open folder",
+                OnAction = delegate { OpenDirOrParent(nrDir); }
+            });
+
+            string sdlDll = System.IO.Path.Combine(_binDir, "SDL3.dll");
+            bool sdlOk = File.Exists(sdlDll);
+            items.Add(new DepItem
+            {
+                Group = "Upscalers and optional runtimes",
+                Name = "SDL3 gamepad runtime (SDL3.dll)",
+                Required = false,
+                Ok = sdlOk,
+                Detail = sdlOk
+                    ? "Found in bin\\SDL3.dll"
+                    : "Not present (optional: XInput + native DualSense HID still work)",
+                Help = "Optional SDL3 controller backend in bin\\SDL3.dll. DualSense USB/Bluetooth and XInput controllers work without it.",
+                ActionLabel = "Open bin\\",
+                OnAction = delegate { OpenDirOrParent(_binDir); }
+            });
+
+            return items;
+        }
+
+        private void BuildDependenciesList(StackPanel list)
+        {
+            var items = CheckDependencies();
+            int missingReq = 0;
+            foreach (var d in items) if (d.Required && !d.Ok) missingReq++;
+
+            var bar = new Grid { Margin = new Thickness(14, 4, 10, 8) };
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var summary = new TextBlock
+            {
+                Text = missingReq == 0
+                    ? "All required dependencies are present and ready."
+                    : missingReq + " required " + (missingReq == 1 ? "dependency is" : "dependencies are") + " missing.",
+                FontFamily = Pal.Semi,
+                FontSize = 13.5,
+                Foreground = missingReq == 0 ? Pal.Green : Pal.Red,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            bar.Children.Add(summary);
+
+            var refreshBtn = new Border
+            {
+                Height = 32,
+                Padding = new Thickness(14, 0, 14, 0),
+                Background = Pal.Panel,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock { Text = "Refresh", FontFamily = Pal.Semi, FontSize = 12.5, Foreground = Pal.Text, VerticalAlignment = VerticalAlignment.Center }
+            };
+            refreshBtn.MouseEnter += delegate { refreshBtn.Background = Pal.RowHover; refreshBtn.BorderBrush = Pal.Dim; };
+            refreshBtn.MouseLeave += delegate { refreshBtn.Background = Pal.Panel; refreshBtn.BorderBrush = Pal.Line; };
+            refreshBtn.MouseLeftButtonUp += delegate { Show("settings"); };
+            Grid.SetColumn(refreshBtn, 1);
+            bar.Children.Add(refreshBtn);
+
+            list.Children.Add(new Border
+            {
+                Background = Pal.Panel,
+                BorderBrush = missingReq == 0 ? Pal.Line : Pal.Red,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 8, 4, 8),
+                Margin = new Thickness(0, 0, 0, 6),
+                Child = bar
+            });
+
+            string currentGroup = null;
+            foreach (var d in items)
+            {
+                if (d.Group != currentGroup)
+                {
+                    currentGroup = d.Group;
+                    list.Children.Add(GroupHeading(currentGroup));
+                }
+                list.Children.Add(DepRow(d));
+            }
+        }
+
+        private UIElement DepRow(DepItem d)
+        {
+            var g = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            string badgeText = d.Ok ? "OK" : (d.Required ? "MISSING" : (d.Recommended ? "RECOMMENDED" : "OPTIONAL"));
+            Brush badgeColor = d.Ok ? Pal.Green : (d.Required ? Pal.Red : (d.Recommended ? Pal.Amber : Pal.Muted));
+            var badge = new Border
+            {
+                Height = 22,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(14, 0, 0, 0),
+                Padding = new Thickness(7, 0, 7, 0),
+                Background = Pal.Input,
+                BorderBrush = badgeColor,
+                BorderThickness = new Thickness(1),
+                Child = new TextBlock
+                {
+                    Text = badgeText,
+                    FontFamily = Pal.Semi,
+                    FontSize = 10,
+                    Foreground = badgeColor,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            g.Children.Add(badge);
+
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 16, 0) };
+            info.Children.Add(new TextBlock { Text = d.Name, FontSize = 13.5, Foreground = Pal.Text });
+            info.Children.Add(new TextBlock { Text = d.Detail, FontSize = 11.5, Foreground = d.Ok ? Pal.Muted : badgeColor, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) });
+            Grid.SetColumn(info, 1);
+            g.Children.Add(info);
+
+            var act = new Border
+            {
+                Height = 32,
+                MinWidth = 96,
+                Padding = new Thickness(12, 0, 12, 0),
+                Background = Pal.Panel,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock { Text = d.ActionLabel, FontFamily = Pal.Semi, FontSize = 12, Foreground = Pal.Text, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
+            };
+            act.MouseEnter += delegate { act.Background = Pal.RowHover; act.BorderBrush = Pal.Dim; };
+            act.MouseLeave += delegate { act.Background = Pal.Panel; act.BorderBrush = Pal.Line; };
+            act.MouseLeftButtonUp += delegate { if (d.OnAction != null) d.OnAction(); };
+            Grid.SetColumn(act, 2);
+            g.Children.Add(act);
+
+            var row = new Border
+            {
+                Child = g,
+                Background = Brushes.Transparent,
+                MinHeight = 52,
+                Padding = new Thickness(0, 6, 10, 6)
+            };
+            var accent = new Border { Width = 3, Background = Pal.Red, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Hidden };
+            var holder = new Grid();
+            holder.Children.Add(row);
+            holder.Children.Add(accent);
+            holder.MouseEnter += delegate { row.Background = Pal.RowHover; accent.Visibility = Visibility.Visible; ShowHelpText(d.Name, d.Help); };
+            holder.MouseLeave += delegate { row.Background = Brushes.Transparent; accent.Visibility = Visibility.Hidden; };
+            return holder;
+        }
+
+        // One setting: its name (and in the setup its description) on the left,
+        // its control on the right.
+        private UIElement SettingRow(Opt o, bool inlineHelp)
+        {
+            var g = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(o.Kind == Kind.Folder ? 400 : 290) });
+
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 16, 0) };
+            string rec = inlineHelp ? RecommendedValue(o.Key) : null;
+            if (rec != null)
+            {
+                var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
+                titleRow.Children.Add(new TextBlock { Text = o.Label, FontSize = 14, Foreground = Pal.Text, VerticalAlignment = VerticalAlignment.Center });
+                var recTag = new TextBlock
+                {
+                    Text = "Recommended: " + ChoiceLabel(o, rec),
+                    FontFamily = Pal.Semi,
+                    FontSize = 11,
+                    Foreground = string.Equals(Get(o.Key), rec, StringComparison.OrdinalIgnoreCase) ? Pal.Green : Pal.Amber,
+                    Margin = new Thickness(10, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                string optKey = o.Key;
+                string recVal = rec;
+                _setupRefreshers.Add(delegate
+                {
+                    recTag.Foreground = string.Equals(Get(optKey), recVal, StringComparison.OrdinalIgnoreCase) ? Pal.Green : Pal.Amber;
+                });
+                titleRow.Children.Add(recTag);
+                left.Children.Add(titleRow);
+            }
+            else
+            {
+                left.Children.Add(new TextBlock { Text = o.Label, FontSize = 14, Foreground = Pal.Text });
+            }
+            if (inlineHelp)
+                left.Children.Add(new TextBlock { Text = o.Help, FontSize = 11.5, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
+            g.Children.Add(left);
+
+            UIElement control;
+            switch (o.Kind)
+            {
+                case Kind.Text: control = TextField(o); break;
+                case Kind.Folder: control = FolderField(o); break;
+                default: control = Selector(o); break;
+            }
+            Grid.SetColumn(control, 1);
+            g.Children.Add(control);
+
+            var row = new Border
+            {
+                Child = g,
+                Background = Brushes.Transparent,
+                MinHeight = inlineHelp ? 58 : 46,
+                Padding = new Thickness(0, inlineHelp ? 8 : 4, 10, inlineHelp ? 8 : 4)
+            };
+            var accent = new Border { Width = 3, Background = Pal.Red, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Hidden };
+            var holder = new Grid();
+            holder.Children.Add(row);
+            holder.Children.Add(accent);
+            holder.MouseEnter += delegate { row.Background = Pal.RowHover; accent.Visibility = Visibility.Visible; ShowHelp(o); };
+            holder.MouseLeave += delegate { row.Background = Brushes.Transparent; accent.Visibility = Visibility.Hidden; };
+            return holder;
+        }
+
+        // Every choice of a setting in a list under its picker.
+        private void OpenList(FrameworkElement under, Opt o, Action<string> pick)
+        {
+            var items = new StackPanel();
+            var popup = new Popup { PlacementTarget = under, Placement = PlacementMode.Bottom, StaysOpen = false, Width = under.ActualWidth };
+            string now = Get(o.Key);
+            string rec = _page == "setup" ? RecommendedValue(o.Key) : null;
+            foreach (var c in o.Choices)
+            {
+                var choice = c;
+                bool on = choice.Value == now;
+                bool isRec = rec != null && string.Equals(choice.Value, rec, StringComparison.OrdinalIgnoreCase);
+                var item = new Border
+                {
+                    Height = 32,
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock
+                    {
+                        Text = isRec ? choice.Label + "  (Recommended)" : choice.Label,
+                        FontFamily = Pal.Semi,
+                        FontSize = 13,
+                        Foreground = on ? Pal.Red : (isRec ? Pal.Green : Pal.Text),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center
+                    }
+                };
+                item.MouseEnter += delegate { item.Background = Pal.Line; };
+                item.MouseLeave += delegate { item.Background = Brushes.Transparent; };
+                item.MouseLeftButtonUp += delegate { popup.IsOpen = false; pick(choice.Value); };
+                items.Children.Add(item);
+            }
+            popup.Child = new Border
+            {
+                Background = Pal.Panel,
+                BorderBrush = Pal.Dim,
+                BorderThickness = new Thickness(1),
+                MaxHeight = 330,
+                Child = new ScrollViewer { Content = items, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
+            };
+            popup.IsOpen = true;
+        }
+
+        // < value >: the arrows (or the arrow keys) step through the choices, a click lists them.
+        private UIElement Selector(Opt o)
+        {
+            var g = new Grid { Height = 36, Background = Pal.Input, Cursor = Cursors.Hand, Focusable = true, FocusVisualStyle = null };
+            g.GotKeyboardFocus += delegate { g.Background = Pal.RowHover; };
+            g.LostKeyboardFocus += delegate { g.Background = Pal.Input; };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+            var frame = new Border { BorderBrush = Pal.Line, BorderThickness = new Thickness(1), IsHitTestVisible = false };
+            Grid.SetColumnSpan(frame, 3);
+            g.Children.Add(frame);
+
+            var value = new TextBlock
+            {
+                FontFamily = Pal.Semi,
+                FontSize = 13.5,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            Grid.SetColumn(value, 1);
+            g.Children.Add(value);
+
+            var dots = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 0, 4),
+                IsHitTestVisible = false
+            };
+            if (o.Choices.Length <= 8)
+            {
+                Grid.SetColumn(dots, 1);
+                g.Children.Add(dots);
+            }
+
+            Action refresh = delegate
+            {
+                string v = Get(o.Key);
+                int at = Array.FindIndex(o.Choices, c => c.Value == v);
+                if (at < 0) at = 0;
+                value.Text = o.Choices[at].Label;
+                value.Foreground = o.Choices[at].Value == Opts.InGame ? Pal.Muted : Pal.Text;
+                dots.Children.Clear();
+                if (o.Choices.Length <= 8)
+                    for (int i = 0; i < o.Choices.Length; i++)
+                        dots.Children.Add(new Border { Width = 10, Height = 2, Margin = new Thickness(1.5, 0, 1.5, 0), Background = i == at ? Pal.Red : Pal.Line });
+            };
+            Action<int> step = delegate(int d)
+            {
+                string v = Get(o.Key);
+                int at = Array.FindIndex(o.Choices, c => c.Value == v);
+                if (at < 0) at = 0;
+                at = (at + d + o.Choices.Length) % o.Choices.Length;
+                Set(o.Key, o.Choices[at].Value);
+                refresh();
+                OnChanged(o.Key);
+            };
+
+            var leftArrow = Arrow("M 6,0 L 0,6 L 6,12", delegate { step(-1); });
+            var rightArrow = Arrow("M 0,0 L 6,6 L 0,12", delegate { step(1); });
+            Grid.SetColumn(rightArrow, 2);
+            g.Children.Add(leftArrow);
+            g.Children.Add(rightArrow);
+            // A click on the value lists every choice. (No mouse wheel: scrolling
+            // the page over a setting would change it.)
+            var middle = new Border { Background = Brushes.Transparent };
+            Grid.SetColumn(middle, 1);
+            g.Children.Add(middle);
+            middle.MouseLeftButtonUp += delegate
+            {
+                OpenList(g, o, delegate(string picked) { Set(o.Key, picked); refresh(); OnChanged(o.Key); });
+            };
+            g.KeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Left) { step(-1); e.Handled = true; }
+                if (e.Key == Key.Right) { step(1); e.Handled = true; }
+            };
+            g.MouseEnter += delegate { frame.BorderBrush = Pal.Dim; };
+            g.MouseLeave += delegate { frame.BorderBrush = Pal.Line; };
+            refresh();
+            return g;
+        }
+
+        private UIElement Arrow(string data, Action click)
+        {
+            var path = new Path
+            {
+                Data = Geometry.Parse(data),
+                Stroke = Pal.Muted,
+                StrokeThickness = 1.8,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var b = new Border { Background = Brushes.Transparent, Child = path };
+            b.MouseEnter += delegate { path.Stroke = Pal.Red; };
+            b.MouseLeave += delegate { path.Stroke = Pal.Muted; };
+            b.MouseLeftButtonUp += (s, e) => { click(); e.Handled = true; };
+            return b;
+        }
+
+        private TextBox Box(string text)
+        {
+            var t = new TextBox
+            {
+                Text = text,
+                Height = 36,
+                Background = Pal.Input,
+                Foreground = Pal.Text,
+                CaretBrush = Brushes.White,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 0, 10, 0),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                FontSize = 13
+            };
+            t.GotFocus += delegate { t.BorderBrush = Pal.Red; };
+            t.LostFocus += delegate { t.BorderBrush = Pal.Line; };
+            return t;
+        }
+
+        private UIElement TextField(Opt o)
+        {
+            var t = Box(Get(o.Key));
+            t.TextChanged += delegate { Set(o.Key, t.Text.Trim()); OnChanged(o.Key); };
+            return t;
+        }
+
+        private static string NormalizeGameDir(string raw)
+        {
+            string s = (raw ?? "").Trim().Trim('"');
+            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string parent = System.IO.Path.GetDirectoryName(s);
+                if (!string.IsNullOrEmpty(parent)) return parent;
+            }
+            return s;
+        }
+
+        private UIElement FolderField(Opt o)
+        {
+            bool isGame = o.Key == "game_dir";
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            if (isGame) g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var t = Box(Get(o.Key));
+            t.TextChanged += delegate
+            {
+                string val = isGame ? NormalizeGameDir(t.Text) : t.Text.Trim().Trim('"');
+                Set(o.Key, val);
+                OnChanged(o.Key);
+            };
+            g.Children.Add(t);
+
+            if (isGame)
+            {
+                var pickExe = new Border
+                {
+                    Height = 36,
+                    Padding = new Thickness(12, 0, 12, 0),
+                    Background = Pal.Red,
+                    BorderBrush = Pal.Red,
+                    BorderThickness = new Thickness(0, 1, 1, 1),
+                    Cursor = Cursors.Hand,
+                    Child = new TextBlock { Text = "Pick exe", FontFamily = Pal.Semi, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center }
+                };
+                pickExe.MouseEnter += delegate { pickExe.Background = Pal.RedHover; pickExe.BorderBrush = Pal.RedHover; };
+                pickExe.MouseLeave += delegate { pickExe.Background = Pal.Red; pickExe.BorderBrush = Pal.Red; };
+                pickExe.MouseLeftButtonUp += delegate
+                {
+                    using (var dlg = new WinForms.OpenFileDialog())
+                    {
+                        dlg.Title = "Select " + Brand.TitleExe;
+                        dlg.Filter = Brand.TitleExe + "|" + Brand.TitleExe + "|Executables (*.exe)|*.exe|All files (*.*)|*.*";
+                        string cur = NormalizeGameDir(t.Text);
+                        if (Directory.Exists(cur)) dlg.InitialDirectory = cur;
+                        if (dlg.ShowDialog() == WinForms.DialogResult.OK)
+                        {
+                            string dir = System.IO.Path.GetDirectoryName(dlg.FileName);
+                            if (!string.IsNullOrEmpty(dir)) t.Text = dir;
+                        }
+                    }
+                };
+                Grid.SetColumn(pickExe, 1);
+                g.Children.Add(pickExe);
+            }
+
+            var browse = new Border
+            {
+                Height = 36,
+                Padding = new Thickness(isGame ? 12 : 16, 0, isGame ? 12 : 16, 0),
+                Background = Pal.Panel,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(0, 1, 1, 1),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock { Text = isGame ? "Folder" : "Browse", FontFamily = Pal.Semi, VerticalAlignment = VerticalAlignment.Center }
+            };
+            browse.MouseEnter += delegate { browse.Background = Pal.RowHover; };
+            browse.MouseLeave += delegate { browse.Background = Pal.Panel; };
+            browse.MouseLeftButtonUp += delegate
+            {
+                using (var dlg = new WinForms.FolderBrowserDialog())
+                {
+                    dlg.Description = isGame ? "Choose the folder that holds " + Brand.TitleExe : "Choose the " + o.Label.ToLowerInvariant();
+                    string cur = isGame ? NormalizeGameDir(t.Text) : t.Text.Trim().Trim('"');
+                    if (Directory.Exists(cur)) dlg.SelectedPath = cur;
+                    if (dlg.ShowDialog() == WinForms.DialogResult.OK) t.Text = dlg.SelectedPath;
+                }
+            };
+            Grid.SetColumn(browse, isGame ? 2 : 1);
+            g.Children.Add(browse);
+            return g;
+        }
+
+        // Rows that depend on another setting are redrawn when it changes.
+        private TextBlock _warnings;
+        private TextBlock _folderCheck;
+        private readonly List<Action> _setupRefreshers = new List<Action>();
+
+        private void OnChanged(string key)
+        {
+            if (_warnings != null) UpdateWarnings();
+            if (_folderCheck != null && key == "game_dir") UpdateFolderCheck();
+            if (_page == "setup")
+                foreach (var refresh in _setupRefreshers) refresh();
+        }
+
+        private UIElement WarningsBlock()
+        {
+            _warnings = new TextBlock { Foreground = Pal.Amber, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(14, 12, 14, 0) };
+            UpdateWarnings();
+            return _warnings;
+        }
+
+        private void UpdateWarnings()
+        {
+            string count = Get("frame_generation"), gen = Get("frame_generator"), up = Get("upscaler");
+            bool fgOn = count == "2x" || count == "3x" || count == "4x";
+            var lines = new List<string>();
+            if ((count == "3x" || count == "4x") && (gen == "fsr" || gen == "ditto"))
+                lines.Add("AMD FSR frame generation makes one frame between two real ones, so " + count + " runs as 2x. Pick the built-in generator for 3x or 4x.");
+            if (fgOn && up == "off")
+                lines.Add("Frame generation needs an upscaler on (AMD FSR at native is fine).");
+            if (fgOn && gen == "dlss")
+                lines.Add("DLSS frame generation needs an NVIDIA card; on AMD pick AMD FSR or the built-in generator.");
+            string nr = Get("neural");
+            if (nr != Opts.InGame && nr != "off" && up == "off")
+                lines.Add("Neural rendering needs an upscaler on.");
+            if (Get("neural_card") == "nvidia")
+                lines.Add("Neural rendering on NVIDIA cards is not supported yet and stays off. The normal DLSS upscaler does not need it.");
+            _warnings.Text = string.Join(Environment.NewLine, lines.ToArray());
+            _warnings.Visibility = lines.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private UIElement FolderCheck()
+        {
+            _folderCheck = new TextBlock { FontSize = 12.5, Margin = new Thickness(14, 12, 14, 0), TextWrapping = TextWrapping.Wrap };
+            UpdateFolderCheck();
+            return _folderCheck;
+        }
+
+        private void UpdateFolderCheck()
+        {
+            if (!File.Exists(_appExe))
+            {
+                _folderCheck.Text = "bin\\" + Brand.Exe + " is missing from " + _appDir + ".";
+                _folderCheck.Foreground = Pal.Red;
+            }
+            else if (GameFolderOk())
+            {
+                string dir = NormalizeGameDir(Get("game_dir"));
+                bool hasAppdata = File.Exists(System.IO.Path.Combine(dir, "appdata0.rpf"));
+                bool hasTtdb = File.Exists(System.IO.Path.Combine(dir, "data", "ttdb", "graphics", "ttdb_graphics.ttpf"));
+                if (hasAppdata && hasTtdb)
+                {
+                    _folderCheck.Text = "Found " + Brand.TitleExe + ", appdata0.rpf, and ttdb_graphics.ttpf \u2014 ready to play.";
+                    _folderCheck.Foreground = Pal.Green;
+                }
+                else
+                {
+                    var miss = new List<string>();
+                    if (!hasAppdata) miss.Add("appdata0.rpf");
+                    if (!hasTtdb) miss.Add("data\\ttdb\\graphics\\ttdb_graphics.ttpf");
+                    _folderCheck.Text = "Found " + Brand.TitleExe + ", but missing: " + string.Join(", ", miss.ToArray()) + ".";
+                    _folderCheck.Foreground = Pal.Amber;
+                }
+            }
+            else
+            {
+                _folderCheck.Text = "Pick " + Brand.TitleExe + " or the folder containing your game files.";
+                _folderCheck.Foreground = Pal.Amber;
+            }
+        }
+
+        private bool GameFolderOk()
+        {
+            string dir = NormalizeGameDir(Get("game_dir"));
+            return dir.Length > 0 && File.Exists(System.IO.Path.Combine(dir, Brand.TitleExe)) && File.Exists(_appExe);
+        }
+
+        // ---------------------------------------------------------------- setup & presets
+
+        private static readonly string[][] Recommended =
+        {
+            new[] { "console", "Xbox Series X" },
+            new[] { "display_mode", "borderless" },
+            new[] { "fps", "60" },
+            new[] { "vsync", "0" },
+            new[] { "hdr", "0" },
+            new[] { "upscaler", "fsr" },
+            new[] { "upscaler_mode", "quality" },
+            new[] { "sharpening", "1" },
+            new[] { "frame_generation", "2x" },
+            new[] { "frame_generator", "mvfg" },
+            new[] { "hudless_fg", "1" },
+            new[] { "texture_detail", "full" },
+            new[] { "exposure", "0.0" },
+            new[] { "neural", "off" },
+            new[] { "pipeline_mode", "compile-all" },
+            new[] { "preload_threads", "high" },
+            new[] { "pipeline_wait", "0" },
+            new[] { "stream_budget", "default" },
+            new[] { "lod_scale", Opts.InGame },
+            new[] { "small_cull", Opts.InGame },
+            new[] { "grass", Opts.InGame },
+            new[] { "trees", Opts.InGame },
+            new[] { "vehicle_bias", Opts.InGame },
+            new[] { "vehicle_hd", Opts.InGame },
+            new[] { "particles", Opts.InGame }
+        };
+
+        private static readonly string[][] HighFps =
+        {
+            new[] { "console", "Xbox Series X" },
+            new[] { "display_mode", "borderless" },
+            new[] { "fps", "60" },
+            new[] { "vsync", "0" },
+            new[] { "hdr", "0" },
+            new[] { "upscaler", "fsr" },
+            new[] { "upscaler_mode", "quality" },
+            new[] { "sharpening", "1" },
+            new[] { "frame_generation", "2x" },
+            new[] { "frame_generator", "mvfg" },
+            new[] { "hudless_fg", "1" },
+            new[] { "texture_detail", "full" },
+            new[] { "exposure", "0.0" },
+            new[] { "neural", "off" },
+            new[] { "pipeline_mode", "compile-all" },
+            new[] { "preload_threads", "high" },
+            new[] { "pipeline_wait", "0" },
+            new[] { "stream_budget", "default" },
+            new[] { "lod_scale", "0.85" },
+            new[] { "small_cull", "1.35" },
+            new[] { "grass", "0.75" },
+            new[] { "trees", "medium" },
+            new[] { "vehicle_bias", "0.5" },
+            new[] { "vehicle_hd", "3" },
+            new[] { "particles", "medium" }
+        };
+
+        private static readonly string[][] RecommendedGameIni =
+        {
+            new[] { "reflection_quality", "default" },
+            new[] { "rt_local_shadows", "default" },
+            new[] { "rt_lod_light_shadows", "default" },
+            new[] { "rt_dynamic_shadows", "default" },
+            new[] { "volumetrics_quality", "default" }
+        };
+
+        private static readonly string[][] HighFpsGameIni =
+        {
+            new[] { "reflection_quality", "low" },
+            new[] { "rt_local_shadows", "low" },
+            new[] { "rt_lod_light_shadows", "off" },
+            new[] { "rt_dynamic_shadows", "off" },
+            new[] { "volumetrics_quality", "low" }
+        };
+
+        private static string RecommendedValue(string key)
+        {
+            foreach (var pair in Recommended)
+                if (string.Equals(pair[0], key, StringComparison.OrdinalIgnoreCase))
+                    return pair[1] == Opts.InGame ? null : pair[1];
+            return null;
+        }
+
+        private static string ChoiceLabel(Opt o, string value)
+        {
+            if (o.Choices != null)
+                foreach (var c in o.Choices)
+                    if (string.Equals(c.Value, value, StringComparison.OrdinalIgnoreCase)) return c.Label;
+            return value;
+        }
+
+        private bool IsPresetApplied(string[][] preset)
+        {
+            foreach (var pair in preset)
+                if (!string.Equals(Get(pair[0]), pair[1], StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        private bool IsRecommendedApplied() { return IsPresetApplied(Recommended); }
+        private bool IsHighFpsApplied() { return IsPresetApplied(HighFps); }
+
+        private void UpdateGameSettingsIni(string[][] pairs)
+        {
+            try
+            {
+                string path = System.IO.Path.Combine(_appDir, "data", "7952987A", "settings.ini");
+                if (!File.Exists(path)) return;
+                var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in pairs) map[p[0]] = p[1];
+                var lines = File.ReadAllLines(path);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string trim = lines[i].Trim();
+                    if (trim.Length == 0 || trim.StartsWith(";") || trim.StartsWith("#") || trim.StartsWith("[")) continue;
+                    int eq = trim.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = trim.Substring(0, eq).Trim();
+                    string newVal;
+                    if (map.TryGetValue(k, out newVal))
+                        lines[i] = k + " = " + newVal;
+                }
+                File.WriteAllLines(path, lines, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void ApplyPreset(string[][] preset, string[][] gameIni)
+        {
+            foreach (var pair in preset) _s[pair[0]] = pair[1];
+            SaveSettings();
+            if (gameIni != null) UpdateGameSettingsIni(gameIni);
+            if (_page == "setup") Redraw();
+            else if (_page == "settings") Show("settings");
+        }
+
+        private void ApplyRecommended() { ApplyPreset(Recommended, RecommendedGameIni); }
+        private void ApplyHighFps() { ApplyPreset(HighFps, HighFpsGameIni); }
+
+        private UIElement PresetSwitcherBar()
+        {
+            bool recOn = IsRecommendedApplied();
+            bool fpsOn = IsHighFpsApplied();
+            var g = new Grid { Margin = new Thickness(14, 2, 10, 2) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+            left.Children.Add(new TextBlock
+            {
+                Text = "Quick presets",
+                FontFamily = Pal.Semi,
+                FontSize = 13.5,
+                Foreground = Pal.Text
+            });
+            left.Children.Add(new TextBlock
+            {
+                Text = fpsOn
+                    ? "High FPS active (FSR Quality, Frame Gen 2x, lower RT shadows & draw calls, Compile all). Switch back to Recommended anytime."
+                    : (recOn
+                        ? "Recommended AMD preset active (FSR Quality, Frame Gen 2x, Compile all)."
+                        : "Custom settings active. Pick a preset to apply it in one click."),
+                FontSize = 11.5,
+                Foreground = fpsOn || recOn ? Pal.Green : Pal.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            g.Children.Add(left);
+
+            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            btns.Children.Add(PresetPill("Recommended AMD", recOn, delegate { ApplyRecommended(); }));
+            var fpsBtn = PresetPill("High FPS", fpsOn, delegate { ApplyHighFps(); });
+            fpsBtn.Margin = new Thickness(8, 0, 0, 0);
+            btns.Children.Add(fpsBtn);
+            Grid.SetColumn(btns, 1);
+            g.Children.Add(btns);
+
+            return new Border
+            {
+                Background = Pal.Panel,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 10, 4, 10),
+                Margin = new Thickness(0, 0, 0, 10),
+                Child = g
+            };
+        }
+
+        private Border PresetPill(string label, bool active, Action click)
+        {
+            var b = new Border
+            {
+                Height = 32,
+                Padding = new Thickness(14, 0, 14, 0),
+                Background = active ? Pal.Input : Pal.Red,
+                BorderBrush = active ? Pal.Green : Pal.Red,
+                BorderThickness = new Thickness(1),
+                Cursor = active ? Cursors.Arrow : Cursors.Hand,
+                Child = new TextBlock
+                {
+                    Text = active ? label + " (Active)" : label,
+                    FontFamily = Pal.Semi,
+                    FontSize = 12,
+                    Foreground = active ? Pal.Green : Brushes.White,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            if (!active)
+            {
+                b.MouseEnter += delegate { b.Background = Pal.RedHover; b.BorderBrush = Pal.RedHover; };
+                b.MouseLeave += delegate { b.Background = Pal.Red; b.BorderBrush = Pal.Red; };
+                b.MouseLeftButtonUp += delegate { click(); };
+            }
+            return b;
+        }
+
+        private UIElement PresetCard(string title, string summary, string buttonLabel, bool applied, Action onApply, Thickness margin)
+        {
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var left = new StackPanel { Margin = new Thickness(0, 0, 18, 0) };
+            var head = new StackPanel { Orientation = Orientation.Horizontal };
+            head.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontFamily = Pal.Semi,
+                FontSize = 14.5,
+                Foreground = Pal.Text
+            });
+            if (applied)
+            {
+                head.Children.Add(new TextBlock
+                {
+                    Text = "Active",
+                    FontFamily = Pal.Semi,
+                    FontSize = 11.5,
+                    Foreground = Pal.Green,
+                    Margin = new Thickness(10, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            left.Children.Add(head);
+            left.Children.Add(new TextBlock
+            {
+                Text = summary,
+                FontSize = 12,
+                Foreground = Pal.Muted,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+            g.Children.Add(left);
+
+            var btnText = new TextBlock
+            {
+                Text = applied ? "Applied" : buttonLabel,
+                FontFamily = Pal.Semi,
+                FontSize = 13,
+                Foreground = applied ? Pal.Green : Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var btn = new Border
+            {
+                Height = 38,
+                MinWidth = 148,
+                Padding = new Thickness(16, 0, 16, 0),
+                Background = applied ? Pal.Input : Pal.Red,
+                BorderBrush = applied ? Pal.Line : Pal.Red,
+                BorderThickness = new Thickness(1),
+                Cursor = applied ? Cursors.Arrow : Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = btnText
+            };
+            if (!applied)
+            {
+                btn.MouseEnter += delegate { btn.Background = Pal.RedHover; btn.BorderBrush = Pal.RedHover; };
+                btn.MouseLeave += delegate { btn.Background = Pal.Red; btn.BorderBrush = Pal.Red; };
+                btn.MouseLeftButtonUp += delegate { onApply(); };
+            }
+            Grid.SetColumn(btn, 1);
+            g.Children.Add(btn);
+
+            return new Border
+            {
+                Background = Pal.Panel,
+                BorderBrush = applied ? Pal.Green : Pal.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(18, 14, 18, 14),
+                Margin = margin,
+                Child = g
+            };
+        }
+
+        private UIElement RecommendedCard()
+        {
+            return PresetCard(
+                "Recommended AMD preset",
+                "Series X \u00B7 Borderless, 60 fps, V-Sync Off \u00B7 AMD FSR (Quality, Sharpening 1) \u00B7 Frame Gen 2x (Built-in MVFG, HUD sharp) \u00B7 Full textures \u00B7 Neural Off \u00B7 Compile all shaders (High threads).",
+                "Use recommended",
+                IsRecommendedApplied(),
+                delegate { ApplyRecommended(); },
+                new Thickness(14, 18, 10, 0));
+        }
+
+        private UIElement HighFpsCard()
+        {
+            return PresetCard(
+                "High FPS preset",
+                "FSR Quality \u00B7 Frame Gen 2x (MVFG) \u00B7 Lower RT shadows, reflections & volumetrics \u00B7 Fewer CPU draw calls (small cull 1.35, LOD 0.85, grass 0.75, trees/particles medium, vehicle bias 0.5 / HD 3) \u00B7 Compile all shaders (High threads).",
+                "Use High FPS",
+                IsHighFpsApplied(),
+                delegate { ApplyHighFps(); },
+                new Thickness(14, 10, 10, 0));
+        }
+
+        private class Step
+        {
+            public string Title;
+            public string Intro;
+            public string[] Keys;
+        }
+
+        private static readonly Step[] Steps =
+        {
+            new Step { Title = "Welcome", Intro = "A few choices and you are ready to play. Apply the recommended AMD preset below or pick each setting yourself; you can change any of them later in Settings.", Keys = new[] { "game_dir" } },
+            new Step { Title = "Display", Intro = "How the game is shown on your screen.", Keys = new[] { "resolution", "display_mode", "fps", "vsync", "hor_plus", "hdr" } },
+            new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
+            new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads", "skip_intro" } },
+            new Step { Title = "Controls", Intro = "How you play.", Keys = new[] { "controls", "prompts", "direct_mouse", "mouse_sens" } },
+            new Step { Title = "Ready", Intro = "Your settings are saved. Press Play to start.", Keys = new string[0] }
+        };
+
+        private UIElement BuildSetup()
+        {
+            _warnings = null;
+            _folderCheck = null;
+            _setupRefreshers.Clear();
+            var page = new Grid();
+            page.Children.Add(Sunset());
+            page.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(200, 9, 9, 12)) });
+
+            var step = Steps[_setupStep];
+            var card = new Grid
+            {
+                Width = 760,
+                Margin = new Thickness(0, 52, 0, 40),
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            card.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            card.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            card.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var head = new StackPanel { Margin = new Thickness(0, 0, 0, 18) };
+            var progress = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 18) };
+            for (int i = 0; i < Steps.Length; i++)
+                progress.Children.Add(new Border
+                {
+                    Width = 36,
+                    Height = 3,
+                    Margin = new Thickness(0, 0, 6, 0),
+                    Background = i <= _setupStep ? Pal.Red : Pal.Line
+                });
+            head.Children.Add(progress);
+            head.Children.Add(new TextBlock
+            {
+                Text = "Step " + (_setupStep + 1) + " of " + Steps.Length,
+                FontSize = 12.5,
+                Foreground = Pal.Muted
+            });
+            head.Children.Add(Slant(new TextBlock
+            {
+                Text = step.Title,
+                FontFamily = Pal.Heavy,
+                FontSize = 40,
+                Margin = new Thickness(0, 0, 0, 4)
+            }));
+            head.Children.Add(new TextBlock { Text = step.Intro, FontSize = 14, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap });
+            card.Children.Add(head);
+
+            var rows = new StackPanel();
+            foreach (string key in step.Keys) rows.Children.Add(SettingRow(Opts.Get(key), true));
+            if (step.Title == "Welcome")
+            {
+                rows.Children.Add(FolderCheck());
+                rows.Children.Add(RecommendedCard());
+                rows.Children.Add(HighFpsCard());
+            }
+            if (step.Title == "Graphics") rows.Children.Add(WarningsBlock());
+            if (step.Title == "Ready")
+            {
+                var sum = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+                foreach (var pair in Summary()) sum.Children.Add(Chip(pair[0], pair[1]));
+                rows.Children.Add(sum);
+            }
+            var scroll = new ScrollViewer { Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            Grid.SetRow(scroll, 1);
+            card.Children.Add(scroll);
+
+            var buttons = new Grid { Margin = new Thickness(0, 22, 0, 0) };
+            if (_setupStep > 0)
+            {
+                var back = TextButton("Back", delegate { _setupStep--; Redraw(); });
+                back.VerticalAlignment = VerticalAlignment.Center;
+                back.HorizontalAlignment = HorizontalAlignment.Left;
+                buttons.Children.Add(back);
+            }
+            if (step.Title == "Display" || step.Title == "Graphics" || step.Title == "Performance")
+            {
+                var useRec = TextButton("Use recommended", delegate { ApplyRecommended(); });
+                useRec.VerticalAlignment = VerticalAlignment.Center;
+                useRec.HorizontalAlignment = HorizontalAlignment.Center;
+                useRec.Visibility = IsRecommendedApplied() ? Visibility.Collapsed : Visibility.Visible;
+                _setupRefreshers.Add(delegate { useRec.Visibility = IsRecommendedApplied() ? Visibility.Collapsed : Visibility.Visible; });
+                buttons.Children.Add(useRec);
+            }
+            bool last = _setupStep == Steps.Length - 1;
+            var next = SolidButton(last ? "Go to Play" : "Next", delegate
+            {
+                if (last)
+                {
+                    Set("setup_done", "1");
+                    Show("play");
+                }
+                else { _setupStep++; Redraw(); }
+            });
+            next.HorizontalAlignment = HorizontalAlignment.Right;
+            buttons.Children.Add(next);
+            Grid.SetRow(buttons, 2);
+            card.Children.Add(buttons);
+
+            page.Children.Add(card);
+            return page;
+        }
+
+        private void Redraw()
+        {
+            _content.Children.Clear();
+            _content.Children.Add(BuildSetup());
+        }
+
+        private Border SolidButton(string label, MouseButtonEventHandler click)
+        {
+            var text = new TextBlock
+            {
+                Text = label,
+                FontFamily = Pal.Semi,
+                FontSize = 14.5,
+                Foreground = Brushes.White,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var b = new Border { MinWidth = 150, Height = 44, Padding = new Thickness(24, 0, 24, 0), Background = Pal.Red, Cursor = Cursors.Hand, Child = text };
+            b.MouseEnter += delegate { b.Background = Pal.RedHover; };
+            b.MouseLeave += delegate { b.Background = Pal.Red; };
+            b.MouseLeftButtonUp += click;
+            return b;
+        }
+
+        // ---------------------------------------------------------------- launching
+
+        // Slants a heavy title like the logo's L, whichever faces the font has.
+        private static TextBlock Slant(TextBlock t)
+        {
+            t.FontStyle = FontStyles.Normal;
+            t.RenderTransformOrigin = new Point(0, 1);
+            t.RenderTransform = new SkewTransform(-10, 0);
+            t.HorizontalAlignment = HorizontalAlignment.Left;
+            TextOptions.SetTextFormattingMode(t, TextFormattingMode.Ideal);
+            return t;
+        }
+
+        private static void SetIf(ProcessStartInfo psi, string variable, string value)
+        {
+            if (!string.IsNullOrWhiteSpace(value) && value != Opts.InGame) psi.EnvironmentVariables[variable] = value;
+        }
+
+        private void Launch(bool preloadOnly)
+        {
+            if (_running != null)
+            {
+                Message("The game is already running.");
+                return;
+            }
+            if (!File.Exists(_appExe))
+            {
+                Message("bin\\" + Brand.Exe + " is missing from " + _appDir + ".");
+                return;
+            }
+            if (!GameFolderOk())
+            {
+                Message("Choose the folder that holds " + Brand.TitleExe + " first (Settings > Game).");
+                _settingsTab = "game";
+                Show("settings");
+                return;
+            }
+            SaveSettings();
+
+            string gameDir = Get("game_dir").Trim().Trim('"');
+            string cacheDir = System.IO.Path.Combine(_appDir, "cache");
+            string dataDir = System.IO.Path.Combine(_appDir, "data");
+            Directory.CreateDirectory(cacheDir);
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(System.IO.Path.Combine(_appDir, "logs"));
+
+            string budget = Get("stream_budget").Trim();
+            var args = new StringBuilder();
+            args.Append("run \"").Append(System.IO.Path.Combine(gameDir, Brand.TitleExe)).Append("\" --execute");
+            if (Get("console").IndexOf("Series S", StringComparison.OrdinalIgnoreCase) >= 0) args.Append(" --console series-s");
+            if (budget.Length > 0 && !budget.Equals("default", StringComparison.OrdinalIgnoreCase)) args.Append(" --stream-budget ").Append(budget);
+            args.Append(" --");
+            if (Get("skip_intro") == "1") args.Append(" -skipToIIS");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = _appExe,
+                Arguments = args.ToString(),
+                WorkingDirectory = _appDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            var inherited = new List<string>();
+            foreach (string k in psi.EnvironmentVariables.Keys)
+                if (k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(k);
+            foreach (var k in inherited) psi.EnvironmentVariables.Remove(k);
+
+            var env = psi.EnvironmentVariables;
+            env["LARP_CACHE_DIR"] = cacheDir;
+            env["LARP_DATA_DIR"] = dataDir;
+            env["LARP_DLSS_PATH"] = FolderOr("dlss_dir", "dlss");
+            env["LARP_FSR_PATH"] = FolderOr("fsr_dir", "fsr");
+            // The game has only the AMD runtime: with NVIDIA picked, neural rendering stays off.
+            bool neuralNvidia = Get("neural_card") == "nvidia";
+            env["LARP_NEURAL_DIR"] = neuralNvidia ? FolderOr("neural_dir_nvidia", "dlss5-nvidia") : FolderOr("neural_dir", "dlss5nr");
+            string fpsEnv = Get("fps");
+            env["LARP_FRAME_RATE"] = string.Equals(fpsEnv, "off", StringComparison.OrdinalIgnoreCase) ? "240" : fpsEnv;
+            env["LARP_TRAINER"] = "1";
+            env["LARP_DARK_TITLE"] = "1";
+            env["LARP_DISPLAY_MODE"] = Get("display_mode");
+            string res = Get("resolution");
+            if (res != "Title Default") env["LARP_RESOLUTION"] = res;
+            env["LARP_PRELOAD_THREADS"] = Get("preload_threads");
+            env["LARP_FG_HUDLESS"] = Get("hudless_fg") == "1" ? "1" : "0";
+            if (Get("skip_intro") == "1") env["LARP_SKIP_INTRO"] = "1";
+            if (Get("pipeline_wait") == "1") env["LARP_PIPELINE_WAIT_MS"] = "8";
+            if (Get("hdr") == "1") env["LARP_HDR"] = "1";
+            if (Get("vsync") == "1") env["LARP_VSYNC"] = "1";
+            if (Get("hor_plus") != "1") env["LARP_HOR_PLUS"] = "0";
+
+            SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
+            SetIf(psi, "LARP_UPSCALER_SCALE", Get("upscaler_mode"));
+            SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
+            SetIf(psi, "LARP_FRAME_GENERATION", Get("frame_generation"));
+            SetIf(psi, "LARP_FRAME_GENERATOR", Get("frame_generator"));
+            SetIf(psi, "LARP_TEXTURE_DETAIL", Get("texture_detail"));
+            SetIf(psi, "LARP_EXPOSURE", Get("exposure"));
+            SetIf(psi, "LARP_NEURAL", neuralNvidia ? "off" : Get("neural"));
+            SetIf(psi, "LARP_NEURAL_STYLE", Get("neural_style"));
+            SetIf(psi, "LARP_NEURAL_STRENGTH", Get("neural_strength"));
+            SetIf(psi, "LARP_NEURAL_PRESET", Get("neural_preset"));
+            string sync = Get("neural_sync");
+            if (sync == "on" || sync == "off") env["LARP_NEURAL_SYNC"] = sync == "on" ? "1" : "0";
+            string follow = Get("neural_follow");
+            if (follow == "on" || follow == "off") env["LARP_NEURAL_FOLLOW_MOTION"] = follow == "on" ? "1" : "0";
+
+            SetIf(psi, "LARP_LOD_SCALE", Get("lod_scale"));
+            SetIf(psi, "LARP_SMALL_CULL", Get("small_cull"));
+            SetIf(psi, "LARP_VEHICLE_LOD_BIAS", Get("vehicle_bias"));
+            SetIf(psi, "LARP_VEHICLE_HD_COUNT", Get("vehicle_hd"));
+            SetIf(psi, "LARP_VEHICLE_TEXTURES", Get("vehicle_tex"));
+            SetIf(psi, "LARP_PARTICLE_QUALITY", Get("particles"));
+            SetIf(psi, "LARP_GRASS_LOD", Get("grass"));
+            SetIf(psi, "LARP_TREE_QUALITY", Get("trees"));
+
+            env["LARP_CONTROLS"] = Get("controls");
+            env["LARP_PROMPTS"] = Get("prompts");
+            env["LARP_DS_TRIGGERS"] = Get("ds_triggers") == "1" ? "1" : "0";
+            if (Get("direct_mouse") == "1")
+            {
+                env["LARP_MOUSE_CAMERA"] = "direct";
+                SetIf(psi, "LARP_MOUSE_CAMERA_SENS", Get("mouse_sens").Trim());
+            }
+            if (Get("first_person") == "1") env["LARP_FIRST_PERSON"] = "1";
+            if (Get("kb_driving") == "1") env["LARP_KEYBOARD_DRIVING"] = "1";
+
+            // LARP_GPU_TIMING makes every submission wait for the GPU: never passed on.
+            env.Remove("LARP_GPU_TIMING");
+            if (Get("diag_log") == "1" || Get("diag_frames") == "1") env["LARP_DIAG_LOG"] = Get("diag_frames") == "1" ? "2" : "1";
+            if (Get("cpu_profile") == "1")
+            {
+                env["LARP_CPU_PROFILE"] = "1";
+                if (!env.ContainsKey("LARP_DIAG_LOG")) env["LARP_DIAG_LOG"] = "1";
+            }
+
+            string mode = Get("pipeline_mode");
+            string preNote = "";
+            if (mode == "compile-all" && !preloadOnly) env["LARP_PIPELINE_KEEP_ALL"] = "1";
+            if (preloadOnly)
+            {
+                env["LARP_PRELOAD"] = "1";
+                env["LARP_PIPELINE_BUILD_ALL"] = "1";
+                if (mode == "used-first")
+                {
+                    string used = System.IO.Path.Combine(cacheDir, "pipelines", "used-pipelines.txt");
+                    if (!File.Exists(used) || new FileInfo(used).Length == 0)
+                    {
+                        Message("No shaders have been recorded yet. Play once with Shader compiling on \"Used first\", then build the shader cache.");
+                        return;
+                    }
+                    string cleared = ClearAmdCache();
+                    if (cleared == null) return;
+                    preNote = cleared + Environment.NewLine;
+                    env["LARP_PIPELINE_USED_ONLY"] = "1";
+                }
+            }
+
+            foreach (var part in Get("overrides").Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = part.Substring(0, eq).Trim();
+                if (k.Length > 0) env[k] = part.Substring(eq + 1).Trim();
+            }
+
+            try
+            {
+                File.WriteAllText(_logFile,
+                    "=== Launcher started at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===" + Environment.NewLine +
+                    preNote + "Command: " + _appExe + " " + psi.Arguments + Environment.NewLine, new UTF8Encoding(false));
+
+                var lockedBefore = LockedAmdCacheFiles();
+                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                proc.OutputDataReceived += (s, e) => AppendLogLine(e.Data);
+                proc.ErrorDataReceived += (s, e) => AppendLogLine(e.Data);
+                proc.Exited += delegate
+                {
+                    int code = -1;
+                    try { code = proc.ExitCode; } catch { }
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        _running = null;
+                        bool wasBuilding = _buildingCache;
+                        _buildingCache = false;
+                        ShowStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
+                        RefreshPlayButton();
+                    }));
+                };
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+                _running = proc;
+                _buildingCache = preloadOnly;
+                WatchAmdCache(proc, lockedBefore);
+                ShowStatus(preloadOnly ? "Building the shader cache: it closes by itself when done" : "Running", Pal.Text);
+                RefreshPlayButton();
+            }
+            catch (Exception ex)
+            {
+                Message("The game did not start:\n" + ex.Message);
+            }
+        }
+
+        private string FolderOr(string key, string binSub)
+        {
+            string v = Get(key).Trim().Trim('"');
+            return v.Length == 0 ? System.IO.Path.Combine(_binDir, binSub) : v;
+        }
+
+        private void Message(string text)
+        {
+            MessageBox.Show(this, text, Brand.Name, MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        private void AppendLogLine(string line)
+        {
+            if (line == null) return;
+            try
+            {
+                lock (_logLock) File.AppendAllText(_logFile, line + Environment.NewLine, new UTF8Encoding(false));
+                string trimmed = line.Trim();
+                if (trimmed.Length == 0) return;
+                string left = null;
+                if (_buildingCache)
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(trimmed, @"\((\d+) being made\)");
+                    if (m.Success) left = m.Groups[1].Value;
+                }
+                // Drop the console's colour codes.
+                string plain = System.Text.RegularExpressions.Regex.Replace(trimmed, @"\x1b\[[0-9;]*m", "");
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _logTailText = plain;
+                    if (_logTail != null) _logTail.Text = plain;
+                    if (left != null) ShowStatus("Building the shader cache: " + left + " left (closes by itself when done)", Pal.Text);
+                }));
+            }
+            catch { }
+        }
+
+        // ---------------------------------------------------------------- AMD shader cache
+
+        private static string AmdCacheDir()
+        {
+            return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AMD", "DxcCache");
+        }
+
+        // The .parc files a running program holds open (an exclusive open fails).
+        private static HashSet<string> LockedAmdCacheFiles()
+        {
+            var locked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string dir = AmdCacheDir();
+                if (!Directory.Exists(dir)) return locked;
+                foreach (string f in Directory.GetFiles(dir, "*.parc"))
+                {
+                    try { using (new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.None)) { } }
+                    catch (IOException) { locked.Add(System.IO.Path.GetFileName(f)); }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+            catch { }
+            return locked;
+        }
+
+        // Learns this game's AMD cache file prefix: the files it holds open a
+        // while after its start that nothing held before.
+        private void WatchAmdCache(Process proc, HashSet<string> lockedBefore)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                foreach (int wait in new[] { 60000, 120000 })
+                {
+                    System.Threading.Thread.Sleep(wait);
+                    try { if (proc.HasExited) return; } catch { return; }
+                    var prefixes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string f in LockedAmdCacheFiles())
+                        if (!lockedBefore.Contains(f)) prefixes.Add(f.Split('.')[0]);
+                    if (prefixes.Count == 1)
+                    {
+                        string prefix = System.Linq.Enumerable.First(prefixes);
+                        Dispatcher.BeginInvoke(new Action(() => { if (Get("amd_cache_prefix") != prefix) Set("amd_cache_prefix", prefix); }));
+                        return;
+                    }
+                }
+            });
+        }
+
+        // Deletes this game's AMD shader cache files, after asking; what was done, or null to stop.
+        private string ClearAmdCache()
+        {
+            string prefix = Get("amd_cache_prefix");
+            if (string.IsNullOrEmpty(prefix))
+            {
+                Message("The launcher has not found AMD's shader cache file for this game yet. Play once and keep the game running for two minutes, then build again.");
+                return null;
+            }
+            string dir = AmdCacheDir();
+            string[] files = Directory.Exists(dir) ? Directory.GetFiles(dir, prefix + ".*.parc") : new string[0];
+            long bytes = 0;
+            foreach (string f in files) bytes += new FileInfo(f).Length;
+            if (files.Length > 0)
+            {
+                var answer = MessageBox.Show(this,
+                    "This deletes AMD's shader cache for this game (" + files.Length + " files, " + (bytes / (1024 * 1024)) + " MB in " + dir +
+                    ") and then builds only the shaders you have played with, so they fit in it. The driver rebuilds the cache as you play. Continue?",
+                    Brand.Name, MessageBoxButton.YesNo, MessageBoxImage.Question);
+                if (answer != MessageBoxResult.Yes) return null;
+            }
+            foreach (string f in files)
+            {
+                try { File.Delete(f); }
+                catch (Exception ex)
+                {
+                    Message("Could not delete " + System.IO.Path.GetFileName(f) + " (is the game still running?):\n" + ex.Message);
+                    return null;
+                }
+            }
+            return "Cleared AMD's shader cache for this game: " + files.Length + " files, " + (bytes / (1024 * 1024)) + " MB (" + prefix + ".*.parc)";
+        }
+
+        // ---------------------------------------------------------------- small tools
+
+        private string BuildBadge()
+        {
+            try
+            {
+                string bt = System.IO.Path.Combine(_appDir, "BUILD.txt");
+                if (File.Exists(bt))
+                {
+                    string line = File.ReadAllText(bt).Trim();
+                    int idx = line.IndexOf(" - bin\\", StringComparison.Ordinal);
+                    if (idx > 0) return line.Substring(0, idx).Trim();
+                    return line.Length > 40 ? line.Substring(0, 40) : line;
+                }
+            }
+            catch { }
+            return "Development build";
+        }
+
+        private void OpenExplorer(string path)
+        {
+            if (Directory.Exists(path)) Process.Start("explorer.exe", "\"" + path + "\"");
+        }
+
+        private void OpenInEditor(string path)
+        {
+            if (!File.Exists(path))
+            {
+                string example = System.IO.Path.Combine(_appDir, "controls.example.ini");
+                if (File.Exists(example)) File.Copy(example, path);
+            }
+            if (File.Exists(path)) Process.Start(new ProcessStartInfo("notepad.exe", "\"" + path + "\"") { UseShellExecute = true });
+        }
+
+        private void OpenLog()
+        {
+            if (File.Exists(_logFile)) Process.Start(new ProcessStartInfo("notepad.exe", "\"" + _logFile + "\"") { UseShellExecute = true });
+            else Message("There is no play log yet: play once first.");
+        }
+
+        private void RunZipLogs()
+        {
+            if (!File.Exists(_appExe)) return;
+            try
+            {
+                var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = _appExe,
+                    Arguments = "zip-logs",
+                    WorkingDirectory = _appDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                p.WaitForExit(5000);
+                OpenExplorer(System.IO.Path.Combine(_appDir, "logs"));
+            }
+            catch (Exception ex)
+            {
+                Message("Zipping the logs failed: " + ex.Message);
+            }
+        }
+
+        // ---------------------------------------------------------------- GitHub auto-updater
+
+        private string ReadLocalVersion()
+        {
+            try
+            {
+                string vf = System.IO.Path.Combine(_appDir, ".kestrel-version");
+                if (File.Exists(vf))
+                {
+                    string txt = File.ReadAllText(vf).Trim();
+                    if (!string.IsNullOrEmpty(txt)) return txt;
+                }
+            }
+            catch { }
+            return Brand.Version;
+        }
+
+        private void CleanupPendingUpdateDir()
+        {
+            string updDir = System.IO.Path.Combine(_appDir, ".update");
+            if (!Directory.Exists(updDir)) return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                // Give the updater SFX a moment to finish exiting before removing .update\.
+                for (int i = 0; i < 6; i++)
+                {
+                    System.Threading.Thread.Sleep(500);
+                    try
+                    {
+                        if (Directory.Exists(updDir)) Directory.Delete(updDir, true);
+                        return;
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        private static bool IsNewerVersion(string remoteTag, string localTag)
+        {
+            string r = (remoteTag ?? "").Trim();
+            string l = (localTag ?? "").Trim();
+            if (string.IsNullOrEmpty(r)) return false;
+            if (string.Equals(r, l, StringComparison.OrdinalIgnoreCase)) return false;
+
+            string rn = r.TrimStart('v', 'V');
+            string ln = l.TrimStart('v', 'V');
+            if (string.Equals(rn, ln, StringComparison.OrdinalIgnoreCase)) return false;
+
+            string[] rp = rn.Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            string[] lp = ln.Split(new[] { '.', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            int max = Math.Max(rp.Length, lp.Length);
+            bool anyNumeric = false;
+            for (int i = 0; i < max; i++)
+            {
+                int rv = 0;
+                int lv = 0;
+                bool rOk = i < rp.Length && int.TryParse(rp[i], out rv);
+                bool lOk = i < lp.Length && int.TryParse(lp[i], out lv);
+                if (rOk && lOk)
+                {
+                    anyNumeric = true;
+                    if (rv != lv) return rv > lv;
+                }
+                else if (i < rp.Length && rOk && i >= lp.Length)
+                {
+                    anyNumeric = true;
+                    if (rv > 0) return true;
+                }
+                else if (i < lp.Length && lOk && i >= rp.Length)
+                {
+                    anyNumeric = true;
+                    if (lv > 0) return false;
+                }
+                else
+                {
+                    return !anyNumeric;
+                }
+            }
+            return !anyNumeric;
+        }
+
+        private static void EnsureTls12()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+            }
+            catch { }
+        }
+
+        private void SetUpdateUi(string text, Brush brush, FontFamily font)
+        {
+            if (_updateLink == null) return;
+            _updateLink.Text = text;
+            _updateLink.Foreground = brush;
+            _updateLink.FontFamily = font ?? Pal.Ui;
+        }
+
+        private void CheckForUpdatesAsync(bool manual)
+        {
+            if (_updateChecking || _updateDownloading) return;
+            _updateChecking = true;
+            if (manual) SetUpdateUi("Checking for updates...", Pal.Muted, Pal.Ui);
+
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string tag = null;
+                string url = null;
+                string err = null;
+                try
+                {
+                    EnsureTls12();
+                    var req = (HttpWebRequest)WebRequest.Create("https://api.github.com/repos/" + Brand.Repo + "/releases/latest");
+                    req.UserAgent = "Kestrel-Launcher";
+                    req.Accept = "application/vnd.github+json";
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 10000;
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string json = sr.ReadToEnd();
+                        var tagMatch = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+                        if (tagMatch.Success) tag = tagMatch.Groups[1].Value;
+
+                        var urlMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+                        string fallbackExe = null;
+                        foreach (Match m in urlMatches)
+                        {
+                            string candidate = m.Groups[1].Value.Replace("\\/", "/");
+                            if (candidate.EndsWith("/" + Brand.AssetName, StringComparison.OrdinalIgnoreCase) ||
+                                candidate.EndsWith(Brand.AssetName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                url = candidate;
+                                break;
+                            }
+                            if (fallbackExe == null && candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                fallbackExe = candidate;
+                            }
+                        }
+                        if (string.IsNullOrEmpty(url)) url = fallbackExe;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _updateChecking = false;
+                    if (!string.IsNullOrEmpty(err) || string.IsNullOrEmpty(tag) || string.IsNullOrEmpty(url))
+                    {
+                        if (manual)
+                        {
+                            SetUpdateUi("Update check failed", Pal.Amber, Pal.Ui);
+                            Message("Could not check GitHub for updates.\n\n" + (err ?? "No release asset found at github.com/" + Brand.Repo));
+                        }
+                        return;
+                    }
+
+                    if (IsNewerVersion(tag, _localVersion))
+                    {
+                        _latestTag = tag;
+                        _latestUrl = url;
+                        SetUpdateUi("Update to " + tag, Pal.Green, Pal.Semi);
+                    }
+                    else
+                    {
+                        _latestTag = null;
+                        _latestUrl = null;
+                        SetUpdateUi(manual ? "Up to date (" + _localVersion + ")" : "Check for updates", Pal.Muted, Pal.Ui);
+                    }
+                }));
+            });
+        }
+
+        private void OnUpdateLinkClicked()
+        {
+            if (_updateDownloading || _updateChecking) return;
+            if (!string.IsNullOrEmpty(_latestUrl) && !string.IsNullOrEmpty(_latestTag))
+            {
+                StartUpdateDownload(_latestTag, _latestUrl);
+            }
+            else
+            {
+                CheckForUpdatesAsync(true);
+            }
+        }
+
+        private bool IsEngineRunning()
+        {
+            try
+            {
+                if (_running != null && !_running.HasExited) return true;
+            }
+            catch { }
+            try
+            {
+                string name = System.IO.Path.GetFileNameWithoutExtension(Brand.Exe);
+                if (Process.GetProcessesByName(name).Length > 0) return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private void StartUpdateDownload(string tag, string url)
+        {
+            if (IsEngineRunning())
+            {
+                Message("Close the game before updating, then click Update again.");
+                return;
+            }
+
+            var confirm = MessageBox.Show(this,
+                "Download and install Kestrel " + tag + " from GitHub?\n\nYour game path, saves, shader caches, and settings will be kept.",
+                Brand.Name + " — Update", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+
+            _updateDownloading = true;
+            SetUpdateUi("Downloading " + tag + "...", Pal.Amber, Pal.Semi);
+            ShowStatus("Downloading update " + tag + " from GitHub...", Pal.Amber);
+
+            string updDir = System.IO.Path.Combine(_appDir, ".update");
+            string partPath = System.IO.Path.Combine(updDir, Brand.AssetName + ".part");
+            string exePath = System.IO.Path.Combine(updDir, Brand.AssetName);
+
+            try
+            {
+                Directory.CreateDirectory(updDir);
+                if (File.Exists(partPath)) File.Delete(partPath);
+                if (File.Exists(exePath)) File.Delete(exePath);
+            }
+            catch (Exception ex)
+            {
+                _updateDownloading = false;
+                SetUpdateUi("Update to " + tag, Pal.Green, Pal.Semi);
+                Message("Could not prepare update folder:\n" + ex.Message);
+                return;
+            }
+
+            EnsureTls12();
+            var wc = new WebClient();
+            wc.Headers.Add("User-Agent", "Kestrel-Launcher");
+            int lastPct = -1;
+
+            wc.DownloadProgressChanged += delegate(object s, DownloadProgressChangedEventArgs e)
+            {
+                int pct = e.ProgressPercentage;
+                if (pct == lastPct) return;
+                lastPct = pct;
+                double gotMb = e.BytesReceived / (1024.0 * 1024.0);
+                double totMb = e.TotalBytesToReceive / (1024.0 * 1024.0);
+                string label = totMb > 0.1
+                    ? string.Format("Downloading {0}% ({1:0.0}/{2:0.0} MB)", pct, gotMb, totMb)
+                    : string.Format("Downloading {0}%...", pct);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    SetUpdateUi("Updating " + pct + "%...", Pal.Amber, Pal.Semi);
+                    ShowStatus(label, Pal.Amber);
+                }));
+            };
+
+            wc.DownloadFileCompleted += delegate(object s, System.ComponentModel.AsyncCompletedEventArgs e)
+            {
+                wc.Dispose();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (e.Error != null || e.Cancelled)
+                    {
+                        _updateDownloading = false;
+                        try { if (File.Exists(partPath)) File.Delete(partPath); } catch { }
+                        SetUpdateUi("Update to " + tag, Pal.Green, Pal.Semi);
+                        ShowStatus("Update download failed", Pal.Red);
+                        Message("Update download failed:\n" + (e.Error != null ? e.Error.Message : "Cancelled"));
+                        return;
+                    }
+
+                    try
+                    {
+                        if (File.Exists(exePath)) File.Delete(exePath);
+                        File.Move(partPath, exePath);
+                        SaveSettings();
+
+                        int myPid = Process.GetCurrentProcess().Id;
+                        string args = "--update-dir \"" + _appDir + "\" --wait-pid " + myPid + " --version \"" + tag + "\"";
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = exePath,
+                            Arguments = args,
+                            WorkingDirectory = updDir,
+                            UseShellExecute = false
+                        });
+                        Application.Current.Shutdown();
+                    }
+                    catch (Exception ex)
+                    {
+                        _updateDownloading = false;
+                        SetUpdateUi("Update to " + tag, Pal.Green, Pal.Semi);
+                        ShowStatus("Update failed to start", Pal.Red);
+                        Message("Could not launch updater:\n" + ex.Message);
+                    }
+                }));
+            };
+
+            try
+            {
+                wc.DownloadFileAsync(new Uri(url), partPath);
+            }
+            catch (Exception ex)
+            {
+                wc.Dispose();
+                _updateDownloading = false;
+                SetUpdateUi("Update to " + tag, Pal.Green, Pal.Semi);
+                Message("Could not start update download:\n" + ex.Message);
+            }
+        }
+    }
+}

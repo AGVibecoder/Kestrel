@@ -1,0 +1,513 @@
+//! Where every thread is: `LARP_STACKS=<seconds>[,<seconds>...]` prints
+//! each thread's unwound stack as `module+rva` that many seconds after
+//! [`dump_stacks_on_schedule`], to find what a title waits on.
+
+use std::ffi::c_void;
+
+use windows_sys::Wdk::System::Threading::{
+    NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+
+use crate::crash::{MAX_FRAMES, locate};
+
+/// Reads `LARP_STACKS` and, if set, starts a thread that prints every
+/// thread's stack at each listed time (seconds from now).
+pub fn dump_stacks_on_schedule() {
+    let Ok(list) = std::env::var("LARP_STACKS") else {
+        return;
+    };
+    let mut times: Vec<f64> = list
+        .split(',')
+        .filter_map(|t| t.trim().parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    let start = std::time::Instant::now();
+    std::thread::spawn(move || {
+        for t in times {
+            let at = std::time::Duration::from_secs_f64(t.max(0.0));
+            std::thread::sleep(at.saturating_sub(start.elapsed()));
+            dump_stacks();
+        }
+    });
+}
+
+/// This process's threads, all but the calling one ([`sample_thread`]).
+pub fn thread_ids() -> Vec<u32> {
+    // SAFETY: plain queries and a snapshot of this process's threads.
+    let (me, process, snapshot) = unsafe {
+        (
+            GetCurrentThreadId(),
+            GetCurrentProcessId(),
+            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
+        )
+    };
+    let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
+    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            ids.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    ids
+}
+
+/// One thread of this process (not the calling one): the CPU time it has
+/// used so far (kernel and user, in 100 ns units) and its unwound stack,
+/// for the diagnostic log's stall probe. `None` once the thread is gone.
+pub fn sample_thread(id: u32) -> Option<(u64, Vec<u64>)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetThreadTimes;
+    // SAFETY: opens a thread of our own process.
+    let thread = unsafe {
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+    };
+    if thread.is_null() {
+        return None;
+    }
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: writes four FILETIMEs of an open thread.
+    let timed = unsafe { GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    let cpu = if timed { ticks(kernel) + ticks(user) } else { 0 };
+    let (frames, _) = frames_of(thread);
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    Some((cpu, frames))
+}
+
+/// One thread's CPU cycles and CPU time (100 ns, kernel and user) so far,
+/// without stopping it: the diagnostic log's CPU profile asks every thread
+/// and unwinds only those that ran.
+pub fn thread_times(id: u32) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetThreadTimes, THREAD_QUERY_LIMITED_INFORMATION};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    }
+    // SAFETY: opens a thread of our own process for queries.
+    let thread = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+    if thread.is_null() {
+        return None;
+    }
+    let mut cycles = 0u64;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: plain queries of an open thread into locals.
+    let ok = unsafe {
+        QueryThreadCycleTime(thread, &mut cycles) != 0
+            && GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user) != 0
+    };
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    ok.then(|| (cycles, ticks(kernel) + ticks(user)))
+}
+
+/// The start of the function holding `pc` (from its image's unwind table),
+/// or `pc` itself where there is none.
+pub fn function_start(pc: usize) -> usize {
+    let images = images();
+    match images.entry_of(pc) {
+        // SAFETY: an entry of a mapped image's table (the read lock keeps it mapped).
+        Some((base, entry)) => base + unsafe { (*entry).begin } as usize,
+        None => pc,
+    }
+}
+
+/// A loaded image and its function table (`RUNTIME_FUNCTION`s, sorted by
+/// start), read from its own headers.
+struct Image {
+    base: usize,
+    end: usize,
+    table: *const RuntimeFunction,
+    count: usize,
+}
+
+// SAFETY: plain addresses into a mapped image, read under the lock.
+unsafe impl Send for Image {}
+// SAFETY: as above.
+unsafe impl Sync for Image {}
+
+/// `RUNTIME_FUNCTION` (winnt.h).
+#[repr(C)]
+struct RuntimeFunction {
+    begin: u32,
+    end: u32,
+    unwind: u32,
+}
+
+/// The loaded images, sorted by base. Our own copy of what
+/// `RtlLookupFunctionEntry` reads: that reads the loader's inverted
+/// function table, which a DLL load or unload rewrites, and a thread
+/// suspended mid-rewrite left it half written for the unwinder, which
+/// faulted (seen twice: the CPU profile took the game down at a loading
+/// screen and at an alt-tab, reading 0x10057 and 0x110 inside ntdll). This
+/// copy changes only under its write lock, taken by the loader's
+/// notification of a load or unload (before the image is unmapped), and
+/// a sample holds the read lock from before it suspends a thread to after
+/// it resumes it: no image it reads can go meanwhile.
+static IMAGES: std::sync::RwLock<Images> = std::sync::RwLock::new(Images(Vec::new()));
+
+struct Images(Vec<Image>);
+
+impl Images {
+    fn insert(&mut self, base: usize) {
+        let Err(at) = self.0.binary_search_by_key(&base, |i| i.base) else {
+            return;
+        };
+        // SAFETY: `base` is a mapped image: one the loader has just
+        // mapped, or one it lists, read under the write lock that its
+        // unload's notification waits for.
+        if let Some(image) = unsafe { image_at(base) } {
+            self.0.insert(at, image);
+        }
+    }
+
+    fn remove(&mut self, base: usize) {
+        if let Ok(at) = self.0.binary_search_by_key(&base, |i| i.base) {
+            self.0.remove(at);
+        }
+    }
+
+    /// The image holding `pc`.
+    fn image_of(&self, pc: usize) -> Option<&Image> {
+        let at = self.0.partition_point(|i| i.base <= pc).checked_sub(1)?;
+        let image = &self.0[at];
+        (pc < image.end).then_some(image)
+    }
+
+    /// The image base and function table entry covering `pc`, if any.
+    /// Allocates nothing and takes no lock (a suspended thread may hold one).
+    fn entry_of(&self, pc: usize) -> Option<(usize, *const RuntimeFunction)> {
+        let image = self.image_of(pc)?;
+        let rva = u32::try_from(pc - image.base).ok()?;
+        // SAFETY: the image's own table, mapped while it is listed.
+        let table = unsafe { std::slice::from_raw_parts(image.table, image.count) };
+        let at = table.partition_point(|f| f.begin <= rva).checked_sub(1)?;
+        let entry = &table[at];
+        (rva < entry.end).then_some((image.base, std::ptr::from_ref(entry)))
+    }
+}
+
+/// The image mapped at `base` and its function table, from its headers.
+///
+/// # Safety
+/// `base` must be a mapped image.
+unsafe fn image_at(base: usize) -> Option<Image> {
+    // SAFETY: header fields of the mapped image (the caller's promise).
+    let read32 = |at: usize| unsafe { (at as *const u32).read_unaligned() };
+    // PE32+: e_lfanew at 0x3c; the optional header's magic at +0x18 of the
+    // NT headers, SizeOfImage at +0x50, NumberOfRvaAndSizes at +0x84, the
+    // exception directory (the 4th) at +0xa0.
+    let nt = base + read32(base + 0x3c) as usize;
+    if read32(nt) != 0x4550 || read32(nt + 0x18) & 0xffff != 0x20b {
+        return None;
+    }
+    let size = read32(nt + 0x50) as usize;
+    let (rva, bytes) = if read32(nt + 0x84) > 3 { (read32(nt + 0xa0), read32(nt + 0xa4)) } else { (0, 0) };
+    let count = if rva == 0 || rva as usize + bytes as usize > size { 0 } else { bytes as usize / 12 };
+    Some(Image { base, end: base + size, table: (base + rva as usize) as *const RuntimeFunction, count })
+}
+
+/// `LDR_DLL_NOTIFICATION_DATA` (the loaded and unloaded forms agree).
+#[repr(C)]
+struct DllNotification {
+    flags: u32,
+    full_name: *const c_void,
+    base_name: *const c_void,
+    base: *const c_void,
+    size: u32,
+}
+
+/// The loader's call at a DLL's load (1) or unload (2); an unload's comes
+/// before the image is unmapped.
+unsafe extern "system" fn dll_notified(reason: u32, data: *const DllNotification, _context: *mut c_void) {
+    if data.is_null() {
+        return;
+    }
+    // SAFETY: the loader's notification data, valid for the call.
+    let base = unsafe { (*data).base } as usize;
+    let mut images = IMAGES.write().unwrap_or_else(|e| e.into_inner());
+    match reason {
+        1 => images.insert(base),
+        2 => images.remove(base),
+        _ => {}
+    }
+}
+
+/// The loaded images, read once (and followed by the loader's
+/// notifications from then on), under the read lock.
+fn images() -> std::sync::RwLockReadGuard<'static, Images> {
+    static FOLLOWED: std::sync::Once = std::sync::Once::new();
+    FOLLOWED.call_once(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        type Register = unsafe extern "system" fn(
+            u32,
+            unsafe extern "system" fn(u32, *const DllNotification, *mut c_void),
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn K32EnumProcessModules(process: HANDLE, modules: *mut usize, bytes: u32, needed: *mut u32) -> i32;
+        }
+        // Held from before the notifications are followed to after the
+        // list is read: a load or unload meanwhile waits, then is applied.
+        let mut images = IMAGES.write().unwrap_or_else(|e| e.into_inner());
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: a lookup of ntdll, loaded for the process's life, and of
+        // one of its exports, called with its documented signature.
+        unsafe {
+            let ntdll = GetModuleHandleW(name.as_ptr());
+            if let Some(register) = GetProcAddress(ntdll, c"LdrRegisterDllNotification".as_ptr().cast()) {
+                let register: Register = std::mem::transmute(register);
+                let mut cookie = std::ptr::null_mut();
+                register(0, dll_notified, std::ptr::null_mut(), &mut cookie);
+            }
+        }
+        let mut bases = vec![0usize; 1024];
+        loop {
+            let mut needed = 0u32;
+            // SAFETY: writes up to `bases`' size of module handles of this
+            // process (the pseudo handle -1).
+            let ok = unsafe {
+                K32EnumProcessModules(-1isize as HANDLE, bases.as_mut_ptr(), (bases.len() * 8) as u32, &mut needed)
+            } != 0;
+            if !ok {
+                bases.clear();
+                break;
+            }
+            let n = needed as usize / 8;
+            if n <= bases.len() {
+                bases.truncate(n);
+                break;
+            }
+            bases.resize(n + 64, 0);
+        }
+        for base in bases {
+            images.insert(base);
+        }
+    });
+    IMAGES.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`crate::crash::unwind_into`] by our copy of the function tables
+/// ([`IMAGES`]): never the loader's.
+fn unwind_by(images: &Images, context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        IMAGE_RUNTIME_FUNCTION_ENTRY, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+    let mut aligned = Aligned(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        match images.entry_of(context.Rip as usize) {
+            Some((base, entry)) => {
+                let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                // SAFETY: `entry` is of the image at `base`, mapped while
+                // the read lock is held; the context is our copy.
+                unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        base as u64,
+                        context.Rip,
+                        entry.cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>(),
+                        context,
+                        &mut data,
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    )
+                };
+            }
+            // A leaf function, or code with no table (our thunks): its
+            // return address is at `rsp`.
+            None => {
+                // SAFETY: `rsp` is inside this thread's stack.
+                context.Rip = unsafe { (rsp as *const u64).read() };
+                context.Rsp += 8;
+            }
+        }
+        if context.Rip == 0 {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
+/// `THREAD_BASIC_INFORMATION` (ntddk).
+#[repr(C)]
+struct BasicInfo {
+    exit_status: i32,
+    teb: *const usize,
+    client_id: [usize; 2],
+    affinity: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
+/// `GetThreadContext` wants a 16-byte aligned context.
+#[repr(C, align(16))]
+struct Aligned(CONTEXT);
+
+/// Prints every other thread's stack to stderr. Each thread is suspended
+/// only while its context is read and unwound into a buffer allocated
+/// beforehand (it may hold the heap lock).
+pub fn dump_stacks() {
+    // SAFETY: plain queries and a snapshot of this process's threads.
+    let (me, process, snapshot) = unsafe {
+        (
+            GetCurrentThreadId(),
+            GetCurrentProcessId(),
+            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
+        )
+    };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut ids = Vec::new();
+    // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    // SAFETY: `snapshot` is open; `entry` is sized.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            ids.push(entry.th32ThreadID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(snapshot) };
+    eprintln!("larp: stacks of {} threads", ids.len());
+    for id in ids {
+        // SAFETY: opens a thread of our own process.
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            )
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let (frames, (priority, base)) = frames_of(thread);
+        eprintln!(
+            "  thread {id} \"{}\" start {} priority {priority} (base {base})",
+            name_of(thread),
+            locate(start_of(thread))
+        );
+        for (i, pc) in frames.into_iter().enumerate() {
+            eprintln!("    #{i:<2} {}", locate(pc as usize));
+        }
+        // SAFETY: we opened it.
+        unsafe { CloseHandle(thread) };
+    }
+}
+
+/// The thread's frames and its current and base scheduling priority (0-31).
+fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
+    let mut frames = Vec::with_capacity(MAX_FRAMES);
+    let mut info: BasicInfo = BasicInfo {
+        exit_status: 0,
+        teb: std::ptr::null(),
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    // SAFETY: writes `info`, whose layout and size are the system's.
+    let status = unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<BasicInfo>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != 0 || info.teb.is_null() {
+        return (frames, (0, 0));
+    }
+    // SAFETY: the TEB of a live thread of this process: its NT_TIB holds
+    // the stack base at +8 and the stack limit at +0x10.
+    let (high, low) = unsafe { (info.teb.add(1).read(), info.teb.add(2).read()) };
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    context.0.ContextFlags = CONTEXT_FULL_AMD64;
+    // Taken before the thread stops: a thread stopped in the loader's
+    // notification waits for the write lock, never this side for it.
+    let images = images();
+    // SAFETY: suspends, reads and resumes a thread that is not this one;
+    // nothing between suspend and resume allocates or takes a lock (the
+    // images' read lock is held already).
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return (frames, (info.priority, info.base_priority));
+        }
+        if GetThreadContext(thread, &mut context.0) != 0 {
+            unwind_by(&images, context.0, low, high, &mut frames);
+        }
+        ResumeThread(thread);
+    }
+    drop(images);
+    (frames, (info.priority, info.base_priority))
+}
+
+fn start_of(thread: HANDLE) -> usize {
+    let mut start = 0usize;
+    // SAFETY: writes one pointer-sized start address.
+    unsafe {
+        NtQueryInformationThread(
+            thread,
+            ThreadQuerySetWin32StartAddress,
+            (&raw mut start).cast(),
+            size_of::<usize>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    start
+}
+
+fn name_of(thread: HANDLE) -> String {
+    let mut name = std::ptr::null_mut();
+    // SAFETY: the system allocates the string; we free it with LocalFree.
+    unsafe {
+        if GetThreadDescription(thread, &mut name) < 0 || name.is_null() {
+            return String::new();
+        }
+        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+        LocalFree(name.cast::<c_void>());
+        text
+    }
+}

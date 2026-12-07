@@ -1,0 +1,10 @@
+/target
+/target-portable
+/launcher/out
+/tools/kestrel-sfx/target
+**/*.rs.bk
+*.exe
+*.dll
+*.pdb
+*.obj
+*.res
