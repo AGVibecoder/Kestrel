@@ -1,39 +1,40 @@
 #!/usr/bin/env python3
 """
-Pack and optionally publish Kestrel-Devbuild-Portable.exe to GitHub (AGVibecoder/Kestrel).
+Build and optionally publish the installer, Kestrel-Devbuild-Setup.exe, to GitHub (AGVibecoder/Kestrel).
 
 Examples:
-  # Pack v1.0 locally without uploading:
+  # Build v1.0 locally without uploading:
   python tools/publish-github-release.py --version v1.0 --pack-only
 
   # Update existing release v1.0 asset on GitHub:
   python tools/publish-github-release.py --version v1.0
 
-  # Publish a brand-new release v1.1 (rebuilds launcher, packs exe, creates GitHub release):
+  # Publish a brand-new release v1.1 (rebuilds launcher, builds installer, creates GitHub release):
   python tools/publish-github-release.py --version v1.1
 
   # Also recompile portable x86-64-v3 kestrel.exe before publishing v1.1:
   python tools/publish-github-release.py --version v1.1 --rebuild-engine
 """
 import argparse
+import hashlib
 import os
-import struct
+import shutil
 import subprocess
 import sys
-import time
-import zlib
+
+from version_info import numeric_version, stamp
 
 REPO_ROOT = r"D:\vilauncher\repos\kestrel-devbuild"
 RUNTIME_SRC = r"D:\vilauncher\Kestrel Devbuild"
 LAUNCHER_BUILD_PS1 = os.path.join(REPO_ROOT, "launcher", "build.ps1")
 LAUNCHER_OUT_EXE = os.path.join(REPO_ROOT, "launcher", "out", "Kestrel Launcher.exe")
 PORTABLE_ENGINE_EXE = os.path.join(REPO_ROOT, "target-portable", "release", "larp.exe")
-SFX_STUB_EXE = os.path.join(REPO_ROOT, "tools", "kestrel-sfx", "kestrel-sfx.exe")
-DEFAULT_OUT_EXE = r"D:\vilauncher\Kestrel-Devbuild-Portable.exe"
+SETUP_ISS = os.path.join(REPO_ROOT, "tools", "kestrel-setup.iss")
+STAGE_DIR = os.path.join(REPO_ROOT, "launcher", "out", "stage")
+ISCC_EXE = r"E:\claude\InnoSetup\ISCC.exe"
+DEFAULT_OUT_EXE = r"D:\vilauncher\Kestrel-Devbuild-Setup.exe"
 GH_EXE = r"C:\Program Files\GitHub CLI\gh.EXE"
 GH_REPO = "AGVibecoder/Kestrel"
-
-MAGIC = b"KSTLSFX1"
 
 RELEASE_NOTES = """### Recommended Specs
 - **CPU:** 8+ cores / 16+ threads with AVX2 (x86-64-v3)
@@ -43,6 +44,7 @@ RELEASE_NOTES = """### Recommended Specs
 - **Storage:** NVMe SSD
 - **Pagefile:** Keep your Windows pagefile **only on your fastest drive** (disable pagefiles on slower HDDs/SSDs). *Disclaimer: if your fastest drive isn't your Windows drive, disabling the pagefile on your Windows drive will disable Windows crash reports/dumps — change it back afterward.*
 - **OS:** Windows 10 / 11 (64-bit)
+- **Upscaling & Neural Rendering:** Supports **AMD FSR** (bundled), **NVIDIA DLSS** (bundled, untested), and **DLSS 5 Neural Rendering** (AMD via external `dlss5nr` runtime placed in `bin\\dlss5nr`)
 - **Frame Generation:** Recommended to use the built-in frame generator (supports up to 4x) instead of FSR frame gen; DLSS isn't tested yet.
 
 ### Measured Base FPS (3440×1440, Xbox Series X profile, no frame gen)
@@ -58,13 +60,8 @@ TOP_LEVEL_RUNTIME_FILES = [
     "launcher.ico",
 ]
 
-BIN_SKIP_EXACT = {
-    "kestrel.exe",
-    "kestrel.exe.baseline",
-    "kestrel.exe.championship",
-}
-
-SKIP_SUFFIXES = (".pdb", ".bak", ".baseline", ".championship", ".log", ".tmp")
+BIN_FILES = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"]
+BIN_FOLDERS = ["D3D12", "dlss", "fsr", "shader-replace"]
 
 
 def rebuild_portable_engine():
@@ -80,10 +77,11 @@ def rebuild_portable_engine():
         sys.exit(f"Engine build failed with exit code {r.returncode}")
 
 
-def rebuild_launcher():
+def rebuild_launcher(version: str):
     print("[2/4] Building Kestrel Launcher.exe...")
     r = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", LAUNCHER_BUILD_PS1],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", LAUNCHER_BUILD_PS1,
+         "-Version", numeric_version(version)],
         capture_output=True, text=True
     )
     if r.returncode != 0:
@@ -94,89 +92,61 @@ def rebuild_launcher():
         sys.exit(f"Expected launcher missing: {LAUNCHER_OUT_EXE}")
 
 
-def collect_entries(version: str):
-    """Returns list of (rel_posix_path, bytes_or_filepath)."""
-    entries = []
+def stage_files(version: str, stage: str):
+    """Copies what the installer ships into `stage`. Only the files listed here are shipped."""
+    for path, hint in ((LAUNCHER_OUT_EXE, ""), (PORTABLE_ENGINE_EXE, " (pass --rebuild-engine)")):
+        if not os.path.isfile(path):
+            sys.exit(f"Missing: {path}{hint}")
 
-    if not os.path.isfile(LAUNCHER_OUT_EXE):
-        sys.exit(f"Missing built launcher: {LAUNCHER_OUT_EXE}")
-    if not os.path.isfile(PORTABLE_ENGINE_EXE):
-        sys.exit(f"Missing portable engine: {PORTABLE_ENGINE_EXE} (pass --rebuild-engine)")
-
-    entries.append(("Kestrel Launcher.exe", LAUNCHER_OUT_EXE))
-    entries.append((".kestrel-version", (version.strip() + "\n").encode("utf-8")))
-
+    bin_src, bin_dst = os.path.join(RUNTIME_SRC, "bin"), os.path.join(stage, "bin")
+    os.makedirs(bin_dst)
+    shutil.copy2(LAUNCHER_OUT_EXE, os.path.join(stage, "Kestrel Launcher.exe"))
     for name in TOP_LEVEL_RUNTIME_FILES:
-        src = os.path.join(RUNTIME_SRC, name)
-        if os.path.isfile(src):
-            entries.append((name, src))
+        shutil.copy2(os.path.join(RUNTIME_SRC, name), stage)
+    for name in BIN_FILES:
+        shutil.copy2(os.path.join(bin_src, name), bin_dst)
+    for name in BIN_FOLDERS:
+        shutil.copytree(os.path.join(bin_src, name), os.path.join(bin_dst, name))
+    with open(os.path.join(stage, ".kestrel-version"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(version + "\n")
 
-    entries.append(("bin/kestrel.exe", PORTABLE_ENGINE_EXE))
-
-    bin_root = os.path.join(RUNTIME_SRC, "bin")
-    for root, dirs, files in os.walk(bin_root):
-        dirs.sort()
-        files.sort()
-        for fname in files:
-            low = fname.lower()
-            if low in BIN_SKIP_EXACT or low.endswith(SKIP_SUFFIXES):
-                continue
-            full = os.path.join(root, fname)
-            rel = os.path.relpath(full, RUNTIME_SRC).replace("\\", "/")
-            entries.append((rel, full))
-
-    entries.sort(key=lambda item: item[0].lower())
-    return entries
+    engine = os.path.join(bin_dst, "kestrel.exe")
+    shutil.copy2(PORTABLE_ENGINE_EXE, engine)
+    numeric = numeric_version(version)
+    stamp(engine, numeric, {
+        "CompanyName": "AGVibecoder",
+        "FileDescription": "Kestrel compatibility layer",
+        "FileVersion": numeric,
+        "InternalName": "kestrel",
+        "LegalCopyright": "GPL-3.0-or-later. Based on VIctory and its community fork.",
+        "OriginalFilename": "kestrel.exe",
+        "ProductName": "Kestrel Devbuild",
+        "ProductVersion": version,
+    })
 
 
-def pack_sfx(version: str, out_exe: str, level: int = 6):
-    print(f"[3/4] Packing {out_exe} (version={version})...")
-    if not os.path.isfile(SFX_STUB_EXE):
-        sys.exit(f"Missing SFX stub: {SFX_STUB_EXE}")
-
-    with open(SFX_STUB_EXE, "rb") as f:
-        stub = f.read()
-
-    entries = collect_entries(version)
-    build_id = int(time.time())
-
-    tmp_out = out_exe + ".tmp"
-    total_raw = 0
-    total_comp = 0
-
-    with open(tmp_out, "wb") as out:
-        out.write(stub)
-        payload_offset = out.tell()
-        out.write(struct.pack("<I", len(entries)))
-
-        for rel, src in entries:
-            if isinstance(src, bytes):
-                raw = src
-            else:
-                with open(src, "rb") as f:
-                    raw = f.read()
-            comp = zlib.compress(raw, level) if raw else b""
-            rel_b = rel.encode("utf-8")
-            out.write(struct.pack("<H", len(rel_b)))
-            out.write(rel_b)
-            out.write(struct.pack("<II", len(comp), len(raw)))
-            if comp:
-                out.write(comp)
-            total_raw += len(raw)
-            total_comp += len(comp)
-
-        payload_len = out.tell() - payload_offset
-        out.write(struct.pack("<QQQ", payload_offset, payload_len, build_id))
-        out.write(MAGIC)
-
-    os.replace(tmp_out, out_exe)
-    final_size = os.path.getsize(out_exe)
-    print(
-        f"Packed {len(entries)} files | raw={total_raw/1048576:.2f} MB | "
-        f"exe={final_size/1048576:.2f} MB | build_id={build_id:016x}"
-    )
-    return entries, build_id
-
+def build_installer(version: str, out_exe: str):
+    print(f"[3/4] Building {out_exe} (version={version})...")
+    if not os.path.isfile(ISCC_EXE):
+        sys.exit(f"Missing Inno Setup compiler: {ISCC_EXE}")
+    out_dir, out_name = os.path.split(os.path.abspath(out_exe))
+    stage = STAGE_DIR
+    shutil.rmtree(stage, ignore_errors=True)
+    try:
+        stage_files(version, stage)
+        r = subprocess.run([
+            ISCC_EXE, "/Qp",
+            f"/DStage={stage}", f"/DTag={version}", f"/DNumVersion={numeric_version(version)}",
+            f"/DOutDir={out_dir}", f"/DOutName={os.path.splitext(out_name)[0]}",
+            SETUP_ISS,
+        ])
+        if r.returncode != 0:
+            sys.exit(f"Inno Setup failed with exit code {r.returncode}")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    with open(out_exe, "rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    print(f"Built {out_exe} ({os.path.getsize(out_exe)/1048576:.1f} MB)\nSHA-256: {digest}")
 
 def publish_github(version: str, out_exe: str):
     print(f"[4/4] Publishing {version} to github.com/{GH_REPO}...")
@@ -206,20 +176,21 @@ def publish_github(version: str, out_exe: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Pack & publish Kestrel-Devbuild-Portable.exe to GitHub.")
+    ap = argparse.ArgumentParser(description="Build & publish Kestrel-Devbuild-Setup.exe to GitHub.")
     ap.add_argument("--version", required=True, help="Release tag, e.g. v1.0 or v1.1")
-    ap.add_argument("--out", default=DEFAULT_OUT_EXE, help="Output portable exe path")
-    ap.add_argument("--pack-only", action="store_true", help="Pack locally without uploading to GitHub")
+    ap.add_argument("--out", default=DEFAULT_OUT_EXE, help="Output installer path")
+    ap.add_argument("--pack-only", action="store_true", help="Build locally without uploading to GitHub")
     ap.add_argument("--skip-launcher-build", action="store_true", help="Use existing launcher/out/Kestrel Launcher.exe")
     ap.add_argument("--rebuild-engine", action="store_true", help="Recompile portable x86-64-v3 kestrel.exe first")
     args = ap.parse_args()
+    args.version = args.version.strip()
 
     if args.rebuild_engine:
         rebuild_portable_engine()
     if not args.skip_launcher_build:
-        rebuild_launcher()
+        rebuild_launcher(args.version)
 
-    pack_sfx(args.version, args.out)
+    build_installer(args.version, args.out)
 
     if not args.pack_only:
         publish_github(args.version, args.out)

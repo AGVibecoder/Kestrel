@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
         public const string Version = "v1.0";
-        public const string AssetName = "Kestrel-Devbuild-Portable.exe";
+        public const string AssetName = "Kestrel-Devbuild-Setup.exe";
     }
 
     public class Program
@@ -2446,7 +2446,9 @@ namespace GameLauncher
             if (Get("hor_plus") != "1") env["LARP_HOR_PLUS"] = "0";
 
             SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
-            SetIf(psi, "LARP_UPSCALER_SCALE", Get("upscaler_mode"));
+            string upMode = Get("upscaler_mode");
+            if (!string.IsNullOrEmpty(upMode) && upMode != Opts.InGame)
+                env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(upMode);
             SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
             SetIf(psi, "LARP_FRAME_GENERATION", Get("frame_generation"));
             SetIf(psi, "LARP_FRAME_GENERATOR", Get("frame_generator"));
@@ -2741,6 +2743,18 @@ namespace GameLauncher
 
         // ---------------------------------------------------------------- GitHub auto-updater
 
+        private static string UpscalerScaleValue(string mode)
+        {
+            string m = (mode ?? "").Trim().ToLowerInvariant();
+            if (m == "native") return "1.0";
+            if (m == "ultra quality") return "0.77";
+            if (m == "quality") return "0.6667";
+            if (m == "balanced") return "0.58";
+            if (m == "performance") return "0.5";
+            if (m == "ultra performance") return "0.3333";
+            return mode;
+        }
+
         private string ReadLocalVersion()
         {
             try
@@ -2762,8 +2776,8 @@ namespace GameLauncher
             if (!Directory.Exists(updDir)) return;
             System.Threading.ThreadPool.QueueUserWorkItem(delegate
             {
-                // Give the updater SFX a moment to finish exiting before removing .update\.
-                for (int i = 0; i < 6; i++)
+                // Give the installer time to finish exiting before removing .update\.
+                for (int i = 0; i < 40; i++)
                 {
                     System.Threading.Thread.Sleep(500);
                     try
@@ -3023,8 +3037,8 @@ namespace GameLauncher
                         File.Move(partPath, exePath);
                         SaveSettings();
 
-                        int myPid = Process.GetCurrentProcess().Id;
-                        string args = "--update-dir \"" + _appDir + "\" --wait-pid " + myPid + " --version \"" + tag + "\"";
+                        // The options of tools\kestrel-setup.iss: install over this folder, then open the launcher.
+                        string args = "/SILENT /NORESTART /RELAUNCH=1 /DIR=\"" + _appDir + "\"";
                         Process.Start(new ProcessStartInfo
                         {
                             FileName = exePath,
