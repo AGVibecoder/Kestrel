@@ -3791,16 +3791,19 @@ namespace GameLauncher
         {
             var summary = new Regex(@"(?i)fps:\s*min=\s*([0-9]+(?:\.[0-9]+)?)\s+avg=\s*([0-9]+(?:\.[0-9]+)?)\s+max=\s*([0-9]+(?:\.[0-9]+)?)");
             var sample = new Regex(@"(?i)\bfps=\s*([0-9]+(?:\.[0-9]+)?)");
+            var playSample = new Regex(@"(?i)\b([0-9]+(?:\.[0-9]+)?)\s+fps,");
             foreach (var log in logs)
             {
-                if (!log.Name.StartsWith("logs/diag-", StringComparison.OrdinalIgnoreCase)) continue;
+                bool diagnostic = log.Name.StartsWith("logs/diag-", StringComparison.OrdinalIgnoreCase);
+                bool play = string.Equals(log.Name, "logs/play.log", StringComparison.OrdinalIgnoreCase);
+                if (!diagnostic && !play) continue;
                 string[] lines = log.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 for (int i = lines.Length - 1; i >= 0; i--)
                 {
-                    Match m = summary.Match(lines[i]);
+                    Match m = diagnostic ? summary.Match(lines[i]) : Match.Empty;
                     if (m.Success) return m.Groups[2].Value + " FPS average (latest diagnostic summary)";
-                    m = sample.Match(lines[i]);
-                    if (m.Success) return m.Groups[1].Value + " FPS (latest diagnostic sample)";
+                    m = diagnostic ? sample.Match(lines[i]) : playSample.Match(lines[i]);
+                    if (m.Success) return m.Groups[1].Value + (diagnostic ? " FPS (latest diagnostic sample)" : " FPS (last play-log sample)");
                 }
             }
             return "Not recorded in available logs";
