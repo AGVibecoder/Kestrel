@@ -148,10 +148,11 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
 /// The virtual key of the settings menu (F1) and of the performance panel
-/// (F2, larp_gpu::overlay::perf): neither is given to the title, nor can
+/// (F2 / F3, larp_gpu::overlay::perf): none is given to the title, nor can
 /// a control be bound to it.
 pub const MENU_KEY: u8 = 0x70;
 pub const PERF_KEY: u8 = 0x71;
+pub const PERF_KEY_ALT: u8 = 0x72;
 
 /// Whether the F1 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
@@ -570,7 +571,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
-    *state() = Some(State {
+    let st = State {
         path,
         file,
         opts,
@@ -578,7 +579,9 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
-    });
+    };
+    menu::sync_light_rt_flag(&st);
+    *state() = Some(st);
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

@@ -17,8 +17,113 @@
 mod font;
 pub mod perf;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Current Kestrel build version shown in the F1 and F2/F3 overlays.
+/// Reads `KESTREL_VERSION`, then `<exe>\..\.kestrel-version` or `<exe>\.kestrel-version`,
+/// falling back to `"v1.3"`.
+pub fn build_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        if let Ok(v) = std::env::var("KESTREL_VERSION") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(bin_dir) = exe.parent() {
+                let candidates = [
+                    bin_dir.parent().map(|root| root.join(".kestrel-version")),
+                    Some(bin_dir.join(".kestrel-version")),
+                ];
+                for cand in candidates.into_iter().flatten() {
+                    if let Ok(text) = std::fs::read_to_string(&cand) {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            return trimmed.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        "v1.3".to_owned()
+    })
+}
+
+static LIGHT_RT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Records whether the 5 Light RT & Volumetrics tweaks are active, for the
+/// live F2/F3 overlay summary.
+pub fn set_light_rt_active(on: bool) {
+    LIGHT_RT_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// Whether the 5 Light RT & Volumetrics tweaks are currently active.
+pub fn light_rt_active() -> bool {
+    LIGHT_RT_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Live output resolution `(width, height)`.
+pub fn output_size() -> (u32, u32) {
+    crate::output_mode::current_size()
+}
+
+/// Compact summary of live display/graphics settings for the F1 and F2/F3 overlays:
+/// `(console, output_res, upscaler_and_render, active_flags)`.
+pub fn live_status() -> (&'static str, String, String, String) {
+    let console = if crate::console::current() == crate::console::Console::SeriesS {
+        "Series S"
+    } else {
+        "Series X"
+    };
+    let (ow, oh) = output_size();
+    let out_str = format!("{ow}x{oh}");
+    let (up_name, up_mode) = crate::dlss::active_upscaler_label();
+    let up_str = if crate::dlss::answers() {
+        let (rw, rh) = crate::dlss::render_size(ow as i32, oh as i32);
+        format!("{up_name} {up_mode} ({rw}x{rh})")
+    } else {
+        format!("{up_name} ({ow}x{oh})")
+    };
+    let mut flags: Vec<String> = Vec::new();
+    let each = crate::dlssfg::generated_each();
+    if crate::dlssfg::hard_disabled() {
+        flags.push("0 FG".to_owned());
+    } else if each > 0 {
+        let mult = each + 1;
+        let gen_name = match crate::dlssfg::running() {
+            Some(g) => match g.name() {
+                "DLSS" => "DLSS",
+                "FSR" => "FSR",
+                "MVFG" => "MVFG",
+                "DittoSR" => "Ditto",
+                other => other,
+            },
+            None => "FG",
+        };
+        flags.push(format!("{gen_name} {mult}x"));
+    } else {
+        flags.push("FG Off".to_owned());
+    }
+    let hor_plus = std::env::var("LARP_HOR_PLUS").ok().as_deref().map(str::trim) != Some("0");
+    if hor_plus {
+        flags.push("Hor+".to_owned());
+    }
+    if crate::hdr::hdr_active() {
+        flags.push("HDR".to_owned());
+    }
+    if std::env::var("LARP_VSYNC").ok().as_deref().map(str::trim) == Some("1") {
+        flags.push("VSync".to_owned());
+    }
+    if crate::rt::disabled() {
+        flags.push("RT Off".to_owned());
+    } else if light_rt_active() {
+        flags.push("LightRT".to_owned());
+    }
+    (console, out_str, up_str, flags.join(" "))
+}
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

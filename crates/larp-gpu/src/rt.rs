@@ -217,8 +217,24 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Hard kill-switch (`LARP_NO_RT=1`): disables host ray tracing completely
+/// (no BVH builds, no positions pool, RT shader dispatches skipped).
+#[inline]
+pub fn disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_NO_RT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    if disabled() {
+        TIER.store(0, Ordering::Relaxed);
+        tracing::info!("host ray tracing: disabled completely (LARP_NO_RT=1)");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.

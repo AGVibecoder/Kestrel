@@ -26,13 +26,70 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Where the pixel programs device removals were seen at are kept, beside the translations
+/// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
+const LEARNED_FILE: &str = "no-live-quads-learned.txt";
+static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let learned_path = dir.join(LEARNED_FILE);
+    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
+        .collect();
+    if !learned.is_empty() {
+        tracing::info!(
+            programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
+            "shader translation: pixel programs an earlier run removed the device at leave at the kill (AMD, {LEARNED_FILE})"
+        );
+    }
+    larp_shader::emit::set_learned_no_live_quads(learned);
+    let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Adds the pixel programs of the commands lists stopped at in a device removal
+/// (`host::in_flight`) to the learned list, for the next start; says which are new. Only
+/// on AMD, where the safer form is what helps (0x887A0006 on entering the world).
+pub(crate) fn learn_from_removal(programs: &[u64]) {
+    if programs.is_empty() || !larp_shader::emit::host_is_amd_now() {
+        return;
+    }
+    let Some(path) = LEARNED_PATH.get() else { return };
+    let known: Vec<u64> = std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
+        .collect();
+    let mut new = Vec::new();
+    for &h in programs {
+        if !known.contains(&h) && !new.contains(&h) {
+            new.push(h);
+        }
+    }
+    if new.is_empty() {
+        return;
+    }
+    let text: String = new.iter().map(|h| format!("{h:016x}\n")).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    match written {
+        Ok(()) => tracing::error!(
+            programs = %names,
+            "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
+        ),
+        Err(e) => tracing::warn!(programs = %names, "device removal: the pixel programs could not be noted: {e}"),
     }
 }
 
@@ -86,6 +143,14 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
+            hash.update(&[0]);
+        }
+        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default included
+        // (the host device is made by now): nothing when it takes no program, so the keys of
+        // other hosts stay as they were. The learned list is keyed per program (`cached`).
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
@@ -156,8 +221,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 }
 
 /// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
+/// diagnostics mark, the rules, and the per-program learned flag.
+const KEYED: usize = 32 + 1 + 1 + 32 + 1;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -175,7 +240,18 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    // And whether a device removal on this PC put the program on the learned list: keyed per
+    // program, so a program learned later costs its own translation, not every one's.
+    let learned = larp_shader::emit::learned_takes(container);
+    let input = [
+        &build[..],
+        &[u8::from(wave32)],
+        &[u8::from(diagnostics)],
+        &rules[..],
+        &[u8::from(learned)],
+        container,
+    ]
+    .concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,

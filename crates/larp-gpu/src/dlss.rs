@@ -264,6 +264,40 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Short display label `(upscaler, quality_mode)` for the live overlays.
+pub fn active_upscaler_label() -> (&'static str, String) {
+    let raw = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    let up = match upscaler_of(raw) {
+        DLSS => "DLSS",
+        FSR => "FSR",
+        DITTO => "DittoSR",
+        _ => "Title",
+    };
+    if up == "Title" {
+        return (up, "Default".to_owned());
+    }
+    let s = f32::from_bits(raw as u32);
+    let mode = if (s - 1.0).abs() < 0.02 {
+        "Native".to_owned()
+    } else if (s - 0.77).abs() < 0.02 {
+        "Ultra Q".to_owned()
+    } else if (s - (2.0 / 3.0)).abs() < 0.02 {
+        "Quality".to_owned()
+    } else if (s - 0.58).abs() < 0.02 {
+        "Balanced".to_owned()
+    } else if (s - 0.50).abs() < 0.02 {
+        "Perf".to_owned()
+    } else if (s - (1.0 / 3.0)).abs() < 0.02 {
+        "Ultra P".to_owned()
+    } else {
+        format!("{:.0}%", s * 100.0)
+    };
+    (up, mode)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

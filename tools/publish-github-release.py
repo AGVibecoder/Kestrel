@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """
-Build and optionally publish the installer, Kestrel-Devbuild-Setup.exe, to GitHub (AGVibecoder/Kestrel).
+Build and optionally publish the installer, Kestrel-Setup.exe, to GitHub (AGVibecoder/Kestrel).
 
 Examples:
-  # Build v1.0 locally without uploading:
-  python tools/publish-github-release.py --version v1.0 --pack-only
+  # Build v1.1 locally without uploading:
+  python tools/publish-github-release.py --version v1.1 --pack-only
 
-  # Update existing release v1.0 asset on GitHub:
-  python tools/publish-github-release.py --version v1.0
-
-  # Publish a brand-new release v1.1 (rebuilds launcher, builds installer, creates GitHub release):
+  # Update existing release v1.1 asset on GitHub:
   python tools/publish-github-release.py --version v1.1
 
   # Also recompile portable x86-64-v3 kestrel.exe before publishing v1.1:
@@ -32,26 +29,55 @@ PORTABLE_ENGINE_EXE = os.path.join(REPO_ROOT, "target-portable", "release", "lar
 SETUP_ISS = os.path.join(REPO_ROOT, "tools", "kestrel-setup.iss")
 STAGE_DIR = os.path.join(REPO_ROOT, "launcher", "out", "stage")
 ISCC_EXE = r"E:\claude\InnoSetup\ISCC.exe"
-DEFAULT_OUT_EXE = r"D:\vilauncher\Kestrel-Devbuild-Setup.exe"
+DEFAULT_OUT_EXE = r"D:\vilauncher\Kestrel-Setup.exe"
 GH_EXE = r"C:\Program Files\GitHub CLI\gh.EXE"
 GH_REPO = "AGVibecoder/Kestrel"
 
-RELEASE_NOTES = """### Recommended Specs
+RELEASE_NOTES = r"""### What's New in Kestrel v1.3
+- **Kestrel Branding & Live Status in F1 and F2/F3 Overlays:** Both the **F1** settings menu (classic & modern looks) and the **F2** performance overlay (now also toggleable with **F3**) display **KESTREL**, the build version (`v1.3`), console profile, output & internal render resolutions, upscaler/mode, frame generation (`0 FG` / `FG Off` / `MVFG 2x`), Hor+, HDR, V-Sync, and RT status at the top.
+- **No Frame Gen (100% Off) Kill-Switch:** Standalone toggle in **Settings → Graphics** and live in **F1** (`LARP_NO_FRAME_GEN=1` from Launcher skips loading all frame generation hooks, MVFG shaders, and HUDless capture completely — **0 generated frames, zero overhead**).
+- **Full Ray Tracing & Volumetrics Menu + Master RT Toggle:** Dedicated **Ray tracing & volumetrics** section in **Settings → Graphics** with a master **Ray tracing** toggle (`On` allows RT; `Off` disables DXR/BVH ray tracing via `LARP_NO_RT=1` and automatically turns **Light RT & Volumetrics** off too), standalone **Light RT & Volumetrics** toggle (also live in **F1**), plus individual selectors for RT sun/local/distant/moving shadows, BVH quality, reflections, global illumination, and volumetrics.
+- **Standalone High FPS World-Detail Toggle (`0.85` / `1.35`):** Toggle all 7 High FPS world-detail tweaks (`lod_scale=0.85`, `small_cull_threshold=1.35`, `grass_lod=0.75`, `tree_quality=medium`, `vehicle_lod_bias=0.5`, `vehicle_hd_count=1`, `particle_quality=medium`) on their own in **Settings → Performance** and live in **F1**, without touching your console, upscaler, or frame generation.
+- **Fixed Spinning / Loading Mouse Cursor:** Handled `WM_SETCURSOR` cleanly in the game window procedure so Windows shows a normal stable arrow cursor (or hidden cursor when captured) instead of getting stuck in a spinning loading-cursor loop.
+- **Recommended Preset Uncapped:** The **Recommended** preset now defaults to Frame rate cap **Off** (`240` engine ceiling) out of the box.
+
+### Recommended Specs
 - **CPU:** 8+ cores / 16+ threads with AVX2 (x86-64-v3)
 - **RAM:** 32 GB (process uses ~14 GB working set / ~28 GB commit in-world)
 - **GPU:** DirectX 12 SM 6.6 + hardware Ray Tracing (DXR)
 - **VRAM:** 16 GB+ (~13–13.5 GB used at 3440x1440 Series X; 12 GB minimum at 1080p)
 - **Storage:** NVMe SSD
 - **Pagefile:** Keep your Windows pagefile **only on your fastest drive** (disable pagefiles on slower HDDs/SSDs). *Disclaimer: if your fastest drive isn't your Windows drive, disabling the pagefile on your Windows drive will disable Windows crash reports/dumps — change it back afterward.*
-- **OS:** Windows 10 / 11 (64-bit)
-- **Upscaling & Neural Rendering:** Supports **AMD FSR** (bundled), **NVIDIA DLSS** (bundled, untested), and **DLSS 5 Neural Rendering** (AMD via external `dlss5nr` runtime placed in `bin\\dlss5nr`)
-- **Frame Generation:** Recommended to use the built-in frame generator (supports up to 4x) instead of FSR frame gen; DLSS isn't tested yet.
+- **OS:** Windows 10 / 11 (64-bit; Windows 11 24H2 / WDDM 3.2 recommended on AMD for D3D12 GPU Upload Heaps)
+- **Upscaling & Neural Rendering:** Supports **AMD FSR** (bundled), **NVIDIA DLSS** (bundled, untested), and **DLSS 5 Neural Rendering** (AMD via external `dlss5nr` runtime placed in `bin\dlss5nr`)
+- **Frame Generation:** Recommended to use the built-in frame generator (MVFG, supports up to 4x with clean HUDless UI) instead of FSR frame gen; DLSS isn't tested yet.
 
-### Measured Base FPS (3440×1440, Xbox Series X profile, no frame gen)
+### First-Launch Note
+- On a **brand-new install** (empty shader cache), the pipeline counter starts smaller (~60k–80k) as the game boots and grows to **~180k total** once you load into the world and the full cache is built.
+- Loading into the world for the very first time can occasionally trip Windows' default 2-second GPU timeout (`0x887A0006`) while compiling shaders live. **If you crash on your first launch, just run it again — it's completely fine.** Everything compiled up to that point is already saved in `cache\`, so the next launch loads right past it.
+
+### Sidenote — Reduce Background Windows Defender Stutters
+Running this in an **Administrator PowerShell** keeps Windows Defender fully active while capping scheduled scans to 30% CPU at low priority so background scans don't cause in-game stutters:
+```powershell
+Set-MpPreference -ScanAvgCPULoadFactor 30 -EnableLowCpuPriority $true
+```
+
+### Measured Base FPS (3440×1440, Xbox Series X profile, AMD FSR Quality — 2288×960 internal, no frame gen)
 - **Waterfront Porch:** ~39 FPS avg / 39.0 median / 40.4 max (96% GPU-bound, 0 hitches)
-- **Heavier scenes (Gas Mart / 13k–15k draws):** ~28–35 FPS base (+11% median FPS over baseline)
+- **Heavier scenes (Gas Mart / 13k–15k draws):** ~28–35 FPS base (+11% median FPS vs. unoptimized stock `larp` on the same scene, from our RDNA 3 barrier deduplication, draw fast-path, and copy-queue optimizations)
+- **With Built-in MVFG Frame Generation:** ~78 FPS at **2x** (~56–70 FPS in heavier scenes) or ~150+ FPS at **4x** on top of those base numbers, with HUDless UI compositing keeping the HUD sharp.
 
-At 1080p or 1440p (less GPU-bound than 3440×1440 ultrawide), base FPS will scale higher on equivalent hardware."""
+At 1080p or 1440p (less GPU-bound than 3440×1440 ultrawide), base FPS will scale higher on equivalent hardware.
+
+### Transferring Your Savefile
+1. **Close the game** completely.
+2. Find your old **`saves`** folder:
+   - From another Kestrel / Leonida AMD / launcher install: `<old folder>\data\7952987A\saves\`
+   - From standalone `larp` (no launcher): `%LOCALAPPDATA%\larp\7952987A\saves\` (or wherever `LARP_DATA_DIR` pointed)
+3. Open your new Kestrel install folder (click **Install folder** in the bottom-left of Kestrel Launcher) and navigate to `data\7952987A\` (create the folders if you haven't launched once yet).
+4. Back up or delete any existing `saves` folder there, then **copy your entire `saves` folder** (containing `0009000000000001\...`) into `data\7952987A\saves\`.
+5. *(Optional)* Copy `data\7952987A\settings.ini` too if you want to keep your in-game F10 settings.
+6. Launch the game — your save will load automatically."""
 
 TOP_LEVEL_RUNTIME_FILES = [
     "LICENSE.txt",
@@ -120,7 +146,7 @@ def stage_files(version: str, stage: str):
         "InternalName": "kestrel",
         "LegalCopyright": "GPL-3.0-or-later. Based on VIctory and its community fork.",
         "OriginalFilename": "kestrel.exe",
-        "ProductName": "Kestrel Devbuild",
+        "ProductName": "Kestrel",
         "ProductVersion": version,
     })
 
@@ -166,7 +192,7 @@ def publish_github(version: str, out_exe: str):
         r = subprocess.run([
             GH_EXE, "release", "create", version, out_exe,
             "-R", GH_REPO,
-            "--title", version,
+            "--title", f"Kestrel {version}",
             "--notes", RELEASE_NOTES,
         ])
         if r.returncode != 0:
@@ -176,7 +202,7 @@ def publish_github(version: str, out_exe: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Build & publish Kestrel-Devbuild-Setup.exe to GitHub.")
+    ap = argparse.ArgumentParser(description="Build & publish Kestrel-Setup.exe to GitHub.")
     ap.add_argument("--version", required=True, help="Release tag, e.g. v1.0 or v1.1")
     ap.add_argument("--out", default=DEFAULT_OUT_EXE, help="Output installer path")
     ap.add_argument("--pack-only", action="store_true", help="Build locally without uploading to GitHub")

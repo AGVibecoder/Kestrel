@@ -300,6 +300,20 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    // Keep the mouse cursor stable over the client area instead of leaving
+    // Windows' app-starting/busy spinner active (Xbox title window classes
+    // have no desktop hCursor).
+    if message == wm::WM_SETCURSOR && (lparam & 0xffff) == wm::HTCLIENT as isize {
+        // SAFETY: plain cursor calls on the window's thread.
+        unsafe {
+            wm::SetCursor(if super::gameinput::mouse::is_captured() {
+                std::ptr::null_mut()
+            } else {
+                wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
+            });
+        }
+        return 1;
+    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }

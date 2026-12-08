@@ -1,8 +1,8 @@
-; Installer for Kestrel Devbuild. Built by publish-github-release.py, which passes:
+; Installer for Kestrel. Built by publish-github-release.py, which passes:
 ;   /DStage=<folder with the files to install> /DTag=v1.1 /DNumVersion=1.1.0.0 /DOutDir=... /DOutName=...
 ; Files are installed as they are; settings, saves and caches are never part of it.
 
-#define Product "Kestrel Devbuild"
+#define Product "Kestrel"
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"
 

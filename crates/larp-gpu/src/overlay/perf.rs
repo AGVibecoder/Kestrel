@@ -81,7 +81,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 34;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -319,7 +319,22 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            let (console, out_res, up_res, flags) = super::super::live_status();
+            let version = super::super::build_version();
+            let mut rows = vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        span(0, "KESTREL", Tone::Heading),
+                        right(version, Tone::Value),
+                    ],
+                },
+                line(console, out_res, Tone::Value),
+                line("Render", up_res, Tone::Text),
+                line("Active", flags, Tone::Now),
+                Row { band: Band::Rule, spans: Vec::new() },
+                Row { band: Band::Head, spans: head },
+            ];
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

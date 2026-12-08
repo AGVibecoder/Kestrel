@@ -54,6 +54,11 @@ pub fn mnk_enabled() -> bool {
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Whether the game window currently captures the mouse cursor for camera look.
+pub fn is_captured() -> bool {
+    CAPTURED.load(Ordering::Relaxed)
+}
+
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);

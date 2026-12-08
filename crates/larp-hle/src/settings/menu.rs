@@ -208,9 +208,13 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         TAB_UNTESTED => Page::Untested,
         _ => return Vec::new(),
     };
-    let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
-        .collect();
+    let mut list = Vec::new();
+    if page == TAB_PICTURE {
+        list.push(NO_FG_ROW);
+        list.push(HIGH_FPS_ROW);
+        list.push(LIGHT_RT_ROW);
+    }
+    list.extend((0..s.opts.len()).filter(|&i| s.opts[i].def.page == target));
     // The first page ends with the menu's style: the way to the new look.
     if page == TAB_PICTURE {
         list.push(STYLE_ROW);
@@ -220,6 +224,194 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
+/// Standalone toggle for the 5 Light RT & Volumetrics settings.
+const LIGHT_RT_ROW: usize = usize::MAX - 1;
+/// Standalone toggle for the 7 High FPS world-detail settings (0.85 / 1.35).
+const HIGH_FPS_ROW: usize = usize::MAX - 2;
+/// Standalone toggle to turn Frame Generation completely off (0 FG).
+const NO_FG_ROW: usize = usize::MAX - 3;
+
+/// The 5 RT & Volumetrics settings controlled by the Light RT toggle.
+pub(super) const LIGHT_RT_TARGETS: [(&str, &str); 5] = [
+    ("reflection_quality", "low"),
+    ("volumetrics_quality", "low"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "off"),
+];
+
+/// The 7 High FPS world-detail tweaks (0.85 LOD / 1.35 cull / 0.75 grass).
+pub(super) const HIGH_FPS_TARGETS: [(&str, &str); 7] = [
+    ("lod_scale", "0.85"),
+    ("small_cull_threshold", "1.35"),
+    ("grass_lod", "0.75"),
+    ("tree_quality", "medium"),
+    ("vehicle_lod_bias", "0.5"),
+    ("vehicle_hd_count", "1"),
+    ("particle_quality", "medium"),
+];
+
+pub(super) const LIGHT_RT_LABEL: &str = "Light RT & Volumetrics";
+pub(super) const LIGHT_RT_ABOUT: &str =
+    "Toggles 5 FPS-boosting tweaks together: reflections low, volumetrics low, RT local shadows low, RT distant & moving shadows off.";
+
+pub(super) const HIGH_FPS_LABEL: &str = "High FPS detail (0.85/1.35)";
+pub(super) const HIGH_FPS_ABOUT: &str =
+    "Toggles the 7 High FPS world-detail tweaks: LOD 0.85, small cull 1.35, grass 0.75, trees med, vehicle bias 0.5, HD cars 1, particles med.";
+
+pub(super) const NO_FG_LABEL: &str = "No Frame Gen (0 FG)";
+pub(super) const NO_FG_ABOUT: &str =
+    "Turns frame generation completely off (0 generated frames). Launch with Launcher's No Frame Gen toggle to skip loading FG hooks entirely.";
+
+fn group_state(s: &State, targets: &[(&str, &str)]) -> (bool, bool) {
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    for &(key, want) in targets {
+        if let Some(opt) = s.opts.iter().find(|o| o.def.key == key) {
+            total += 1;
+            let is_match = if let Some((env_text, env_val)) = &opt.env {
+                env_text.eq_ignore_ascii_case(want)
+                    || want.parse::<f64>().is_ok_and(|w| (w - *env_val).abs() < 1e-3)
+            } else {
+                opt.wanted
+                    .and_then(|i| opt.def.choices.get(i))
+                    .is_some_and(|c| c.text.eq_ignore_ascii_case(want))
+            };
+            if is_match {
+                matched += 1;
+            }
+        }
+    }
+    (total > 0 && matched == total, matched > 0)
+}
+
+/// Returns `(all_on, any_on)` for the 5 Light RT & Volumetrics settings.
+pub(super) fn light_rt_state(s: &State) -> (bool, bool) {
+    if larp_gpu::rt::disabled() {
+        return (false, false);
+    }
+    group_state(s, &LIGHT_RT_TARGETS)
+}
+
+/// Returns `(all_on, any_on)` for the 7 High FPS world-detail settings.
+pub(super) fn high_fps_state(s: &State) -> (bool, bool) {
+    group_state(s, &HIGH_FPS_TARGETS)
+}
+
+/// Whether Frame Generation is currently off (or hard-disabled via `LARP_NO_FRAME_GEN=1`).
+pub(super) fn no_fg_on(s: &State) -> bool {
+    if larp_gpu::dlssfg::hard_disabled() {
+        return true;
+    }
+    s.opts
+        .iter()
+        .find(|o| o.def.target == Target::FrameGeneration)
+        .is_none_or(|o| match &o.env {
+            Some((_, v)) => *v < 0.5,
+            None => o.wanted.is_none_or(|i| o.def.choices.get(i).is_none_or(|c| c.value < 0.5)),
+        })
+}
+
+/// Toggles Frame Generation off (0 FG) or back to 2x live.
+pub(super) fn set_no_fg(s: &mut State, disable: bool) {
+    if larp_gpu::dlssfg::hard_disabled() {
+        s.menu.note = Some("Frame generation is hard-disabled (LARP_NO_FRAME_GEN=1: 0 FG).".to_owned());
+        return;
+    }
+    let Some(idx) = s.opts.iter().position(|o| o.def.target == Target::FrameGeneration) else {
+        return;
+    };
+    if let Some(var) = s.opts[idx].def.env.filter(|_| s.opts[idx].env.is_some()) {
+        s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+        return;
+    }
+    let want_text = if disable { "off" } else { "2x" };
+    let pick = s.opts[idx]
+        .def
+        .choices
+        .iter()
+        .position(|c| c.text.eq_ignore_ascii_case(want_text));
+    change(s, idx, pick);
+    s.menu.note = Some(if disable {
+        "No Frame Gen -> ON (frame generation set to off, 0 generated frames).".to_owned()
+    } else {
+        "No Frame Gen -> OFF (frame generation restored to 2x).".to_owned()
+    });
+}
+
+/// Keeps the GPU overlay's Light RT indicator synchronized with settings state.
+pub(super) fn sync_light_rt_flag(s: &State) {
+    larp_gpu::overlay::set_light_rt_active(light_rt_state(s).0);
+}
+
+/// Applies or restores all 5 Light RT & Volumetrics settings live and writes settings.ini.
+pub(super) fn set_light_rt(s: &mut State, on: bool) {
+    if larp_gpu::rt::disabled() {
+        s.menu.note = Some("Ray tracing is fully disabled (LARP_NO_RT=1); Light RT stays off.".to_owned());
+        return;
+    }
+    for &(key, want) in &LIGHT_RT_TARGETS {
+        let Some(idx) = s.opts.iter().position(|o| o.def.key == key) else {
+            continue;
+        };
+        if s.opts[idx].env.is_some() {
+            continue;
+        }
+        let target_pick = if on {
+            s.opts[idx]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text.eq_ignore_ascii_case(want))
+        } else {
+            None
+        };
+        change(s, idx, target_pick);
+    }
+    sync_light_rt_flag(s);
+    s.menu.note = Some(if on {
+        "Light RT & Volumetrics -> on (5 settings applied live).".to_owned()
+    } else {
+        "Light RT & Volumetrics -> off (restored 5 settings to default).".to_owned()
+    });
+}
+
+/// Applies or restores all 7 High FPS world-detail tweaks live and writes settings.ini.
+pub(super) fn set_high_fps(s: &mut State, on: bool) {
+    let mut locked = 0usize;
+    for &(key, want) in &HIGH_FPS_TARGETS {
+        let Some(idx) = s.opts.iter().position(|o| o.def.key == key) else {
+            continue;
+        };
+        if s.opts[idx].env.is_some() {
+            locked += 1;
+            continue;
+        }
+        let target_pick = if on {
+            s.opts[idx]
+                .def
+                .choices
+                .iter()
+                .position(|c| c.text.eq_ignore_ascii_case(want))
+        } else {
+            None
+        };
+        change(s, idx, target_pick);
+    }
+    s.menu.note = Some(if locked > 0 {
+        format!("Updated High FPS detail ({locked} option(s) locked by launcher env vars).")
+    } else if on {
+        "High FPS detail -> on (0.85 LOD / 1.35 cull / 0.75 grass applied live).".to_owned()
+    } else {
+        "High FPS detail -> off (restored 7 world-detail settings to default).".to_owned()
+    });
+}
+
+/// Formatted single-line live status string for F1 menu headers.
+pub(super) fn live_header_summary() -> String {
+    let (console, out_res, up_res, flags) = overlay::live_status();
+    format!("{console} | {out_res} | {up_res} | {flags}")
+}
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -277,7 +469,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         // Prefer a side/middle mouse button click or non-modifier keyboard key
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
-        let ours = |vk: u8| vk == super::MENU_KEY || vk == super::PERF_KEY;
+        let ours = |vk: u8| {
+            vk == super::MENU_KEY || vk == super::PERF_KEY || vk == super::PERF_KEY_ALT
+        };
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
         let key_vk = mouse::take_rebind_mouse_vk()
             .or_else(|| {
@@ -441,7 +635,22 @@ fn act_on(s: &mut State, act: u32) {
         switch_style(s);
         return;
     }
-    if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
+    if o == LIGHT_RT_ROW && act & CONFIRM != 0 {
+        let (on, _) = light_rt_state(s);
+        set_light_rt(s, !on);
+        return;
+    }
+    if o == HIGH_FPS_ROW && act & CONFIRM != 0 {
+        let (on, _) = high_fps_state(s);
+        set_high_fps(s, !on);
+        return;
+    }
+    if o == NO_FG_ROW && act & CONFIRM != 0 {
+        set_no_fg(s, !no_fg_on(s));
+        return;
+    }
+    let special = o == STYLE_ROW || o == LIGHT_RT_ROW || o == HIGH_FPS_ROW || o == NO_FG_ROW;
+    if let Some(e) = s.menu.edit.filter(|_| !special) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -463,7 +672,7 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
-    } else if act & CONFIRM != 0 && o != STYLE_ROW {
+    } else if act & CONFIRM != 0 && !special {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -706,6 +915,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    sync_light_rt_flag(s);
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -793,7 +1003,8 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let brand = format!("KESTREL {}", overlay::build_version());
+    let mut title = vec![span(1, brand, Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
@@ -816,6 +1027,16 @@ fn title_row(page: usize) -> Row {
         column += width;
     }
     row(Band::Title, title)
+}
+
+fn live_summary_row() -> Row {
+    let mut text = live_header_summary();
+    let max = (COLUMNS - 2) as usize;
+    if text.chars().count() > max {
+        text = text.chars().take(max.saturating_sub(1)).collect();
+        text.push('…');
+    }
+    row(Band::Plain, vec![span(1, text, Tone::Value)])
 }
 
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
@@ -874,6 +1095,7 @@ fn show_controls(s: &State) {
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
     rows.push(title_row(TAB_CONTROLS));
+    rows.push(live_summary_row());
     rows.push(row(
         Band::Plain,
         vec![
@@ -1018,6 +1240,7 @@ fn show_classic(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_row(page));
+    rows.push(live_summary_row());
     let about_page = match page {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
         _ => larp_core::i18n::text("menu.page_about.untested"),
@@ -1036,6 +1259,71 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
+        if o == NO_FG_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let hard = larp_gpu::dlssfg::hard_disabled();
+            let off = no_fg_on(s);
+            let (val_text, val_tone, when_str, when_tone) = if hard {
+                ("locked on (0 FG)", Tone::Fixed, "env", Tone::Fixed)
+            } else if off {
+                ("on (0 FG)", Tone::Now, larp_core::i18n::text("menu.when.now"), Tone::Now)
+            } else {
+                ("off (FG active)", Tone::Value, larp_core::i18n::text("menu.when.now"), Tone::Now)
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, NO_FG_LABEL, tone),
+                    span(VALUE_AT, val_text, val_tone),
+                    span(WHEN_AT, when_str, when_tone),
+                ],
+            ));
+            continue;
+        }
+        if o == HIGH_FPS_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (all_on, any_on) = high_fps_state(s);
+            let (val_text, val_tone) = if all_on {
+                ("on (0.85/1.35)", Tone::Now)
+            } else if any_on {
+                ("custom", Tone::Later)
+            } else {
+                ("off (game default)", Tone::Value)
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, HIGH_FPS_LABEL, tone),
+                    span(VALUE_AT, val_text, val_tone),
+                    span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
+                ],
+            ));
+            continue;
+        }
+        if o == LIGHT_RT_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (val_text, val_tone, when_str, when_tone) = if larp_gpu::rt::disabled() {
+                ("off (RT disabled)", Tone::Fixed, "env", Tone::Fixed)
+            } else {
+                let (all_on, any_on) = light_rt_state(s);
+                if all_on {
+                    ("on (5 tweaks)", Tone::Now, larp_core::i18n::text("menu.when.now"), Tone::Now)
+                } else if any_on {
+                    ("custom", Tone::Later, larp_core::i18n::text("menu.when.now"), Tone::Now)
+                } else {
+                    ("off (game default)", Tone::Value, larp_core::i18n::text("menu.when.now"), Tone::Now)
+                }
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, LIGHT_RT_LABEL, tone),
+                    span(VALUE_AT, val_text, val_tone),
+                    span(WHEN_AT, when_str, when_tone),
+                ],
+            ));
+            continue;
+        }
         if o == STYLE_ROW {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             rows.push(row(
@@ -1090,9 +1378,18 @@ fn show_classic(s: &State) {
     }
     rows.push(rule());
     let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
+    let light_rt_row = list.get(at) == Some(&LIGHT_RT_ROW);
+    let high_fps_row = list.get(at) == Some(&HIGH_FPS_ROW);
+    let no_fg_row = list.get(at) == Some(&NO_FG_ROW);
+    let selected = list
+        .get(at)
+        .filter(|&&o| o != STYLE_ROW && o != LIGHT_RT_ROW && o != HIGH_FPS_ROW && o != NO_FG_ROW)
+        .map(|&o| &s.opts[o]);
     let mut about = match selected {
         Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        None if no_fg_row => wrap(NO_FG_ABOUT, (COLUMNS - 2) as usize),
+        None if high_fps_row => wrap(HIGH_FPS_ABOUT, (COLUMNS - 2) as usize),
+        None if light_rt_row => wrap(LIGHT_RT_ABOUT, (COLUMNS - 2) as usize),
         None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         None => Vec::new(),
     };
@@ -1122,6 +1419,29 @@ fn show_classic(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
+        None if no_fg_row => (
+            if larp_gpu::dlssfg::hard_disabled() {
+                "Hard-disabled by LARP_NO_FRAME_GEN=1: 0 generated frames, no FG hooks loaded.".to_owned()
+            } else {
+                "Takes effect immediately and writes settings.ini.".to_owned()
+            },
+            if larp_gpu::dlssfg::hard_disabled() { Tone::Fixed } else { Tone::Now },
+            String::new(),
+        ),
+        None if high_fps_row => (
+            "Takes effect immediately and saves all 7 world-detail tweaks to settings.ini.".to_owned(),
+            Tone::Now,
+            String::new(),
+        ),
+        None if light_rt_row => (
+            if larp_gpu::rt::disabled() {
+                "Ray tracing is fully disabled (LARP_NO_RT=1); Light RT stays off.".to_owned()
+            } else {
+                "Takes effect live (triggers one frame reset for reflections) and saves to settings.ini.".to_owned()
+            },
+            if larp_gpu::rt::disabled() { Tone::Fixed } else { Tone::Now },
+            String::new(),
+        ),
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);

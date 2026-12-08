@@ -235,10 +235,25 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
+/// Hard kill-switch (`LARP_NO_FRAME_GEN=1`): disables all frame generation
+/// probing, context creation, HUDless capture, and present hooks completely.
+#[inline]
+pub fn hard_disabled() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_NO_FRAME_GEN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
+    if hard_disabled() {
+        ASKED.store(0, Relaxed);
+        return 0;
+    }
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
 }
@@ -310,6 +325,9 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if hard_disabled() {
+        return (generator, 0);
+    }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
         _ => (generator, 0),
@@ -363,6 +381,9 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
+    if hard_disabled() {
+        return vec!["frame generation completely disabled (LARP_NO_FRAME_GEN=1: 0 FG, no hooks/contexts loaded)".to_owned()];
+    }
     let mut lines = Vec::new();
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
@@ -610,6 +631,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    if hard_disabled() {
+        return;
+    }
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
@@ -1490,6 +1514,9 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    if hard_disabled() {
+        return false;
+    }
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -1709,10 +1736,17 @@ pub(crate) fn present(
                         }
                     }
                     Of::Mvfg(context) => {
+                        // Generate from the picture without the interface when available, then put
+                        // the interface back unmoved over every generated frame so HUD/minimap/text
+                        // never warp or smear with camera motion vectors.
+                        let bare = hudless.as_ref().filter(|h| {
+                            let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
+                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                        });
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: bare.unwrap_or(&pictures.kept),
                             outputs: &pictures.generated,
                             size,
                             format,
@@ -1723,6 +1757,15 @@ pub(crate) fn present(
                             reset,
                         };
                         failure = context.generate(list, &frame).err();
+                        if let (None, Some(bare)) = (&failure, bare)
+                            && let Err(why) =
+                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
+                        {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("MVFG frame generation: the interface not put back ({why})");
+                            }
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures

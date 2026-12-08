@@ -51,6 +51,12 @@ pub(super) enum Item {
     Start(usize),
     /// Starts the game again (two presses).
     Restart,
+    /// Standalone toggle for the 5 Light RT & Volumetrics settings.
+    LightRt,
+    /// Standalone toggle for the 7 High FPS world-detail tweaks (0.85 / 1.35).
+    HighFps,
+    /// Standalone toggle to turn Frame Generation completely off (0 FG).
+    NoFrameGen,
 }
 
 struct Section {
@@ -70,7 +76,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.image", &["*no_fg", "*high_fps", "*light_rt", "gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
@@ -165,6 +171,15 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*restart" {
                                 return Some(Item::Restart);
                             }
+                            if k == "*light_rt" {
+                                return Some(Item::LightRt);
+                            }
+                            if k == "*high_fps" {
+                                return Some(Item::HighFps);
+                            }
+                            if k == "*no_fg" {
+                                return Some(Item::NoFrameGen);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -225,6 +240,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::LightRt => Some((2, usize::from(menu::light_rt_state(s).0))),
+        Item::HighFps => Some((2, usize::from(menu::high_fps_state(s).0))),
+        Item::NoFrameGen => Some((2, usize::from(menu::no_fg_on(s)))),
         _ => None,
     }
 }
@@ -262,6 +280,24 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Restart => {}
+        Item::LightRt => {
+            let to_on = to == 1;
+            if to_on != menu::light_rt_state(s).0 {
+                menu::set_light_rt(s, to_on);
+            }
+        }
+        Item::HighFps => {
+            let to_on = to == 1;
+            if to_on != menu::high_fps_state(s).0 {
+                menu::set_high_fps(s, to_on);
+            }
+        }
+        Item::NoFrameGen => {
+            let to_on = to == 1;
+            if to_on != menu::no_fg_on(s) {
+                menu::set_no_fg(s, to_on);
+            }
+        }
     }
 }
 
@@ -389,6 +425,27 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_console(s);
                 }
             }
+            Some(Item::LightRt) => {
+                let (on, _) = menu::light_rt_state(s);
+                let to = if act & RESET != 0 { false } else { !on };
+                if to != on {
+                    menu::set_light_rt(s, to);
+                }
+            }
+            Some(Item::HighFps) => {
+                let (on, _) = menu::high_fps_state(s);
+                let to = if act & RESET != 0 { false } else { !on };
+                if to != on {
+                    menu::set_high_fps(s, to);
+                }
+            }
+            Some(Item::NoFrameGen) => {
+                let on = menu::no_fg_on(s);
+                let to = if act & RESET != 0 { false } else { !on };
+                if to != on {
+                    menu::set_no_fg(s, to);
+                }
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
@@ -428,6 +485,7 @@ enum Line {
 struct View {
     chinese: bool,
     title: String,
+    status_line: String,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -518,6 +576,45 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::LightRt => {
+                    let (on, _) = menu::light_rt_state(s);
+                    let off_word = t("menu.choice.off").to_owned();
+                    let on_word = t("menu.choice.on").to_owned();
+                    Line::Row {
+                        label: menu::LIGHT_RT_LABEL.to_owned(),
+                        value: if on { on_word.clone() } else { off_word.clone() },
+                        values: vec![off_word, on_word],
+                        control: Control::Switch(on),
+                        dim: larp_gpu::rt::disabled(),
+                        pending: false,
+                    }
+                }
+                Item::HighFps => {
+                    let (on, _) = menu::high_fps_state(s);
+                    let off_word = t("menu.choice.off").to_owned();
+                    let on_word = t("menu.choice.on").to_owned();
+                    Line::Row {
+                        label: menu::HIGH_FPS_LABEL.to_owned(),
+                        value: if on { on_word.clone() } else { off_word.clone() },
+                        values: vec![off_word, on_word],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::NoFrameGen => {
+                    let on = menu::no_fg_on(s);
+                    let off_word = t("menu.choice.off").to_owned();
+                    let on_word = t("menu.choice.on").to_owned();
+                    Line::Row {
+                        label: menu::NO_FG_LABEL.to_owned(),
+                        value: if on { on_word.clone() } else { off_word.clone() },
+                        values: vec![off_word, on_word],
+                        control: Control::Switch(on),
+                        dim: larp_gpu::dlssfg::hard_disabled(),
+                        pending: false,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -622,6 +719,52 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::LightRt) => {
+            let (on, _) = menu::light_rt_state(s);
+            let note = if larp_gpu::rt::disabled() {
+                "Ray tracing is fully disabled (LARP_NO_RT=1); Light RT stays off.".to_owned()
+            } else {
+                "Applies live (one frame reset for reflections) and writes settings.ini.".to_owned()
+            };
+            (
+                menu::LIGHT_RT_LABEL.to_owned(),
+                menu::LIGHT_RT_ABOUT.to_owned(),
+                vec![
+                    (t("menu.choice.off").to_owned(), !on),
+                    (t("menu.choice.on").to_owned(), on),
+                ],
+                vec![note],
+            )
+        }
+        Some(Item::HighFps) => {
+            let (on, _) = menu::high_fps_state(s);
+            (
+                menu::HIGH_FPS_LABEL.to_owned(),
+                menu::HIGH_FPS_ABOUT.to_owned(),
+                vec![
+                    (t("menu.choice.off").to_owned(), !on),
+                    (t("menu.choice.on").to_owned(), on),
+                ],
+                vec!["Applies all 7 world-detail tweaks live and writes settings.ini.".to_owned()],
+            )
+        }
+        Some(Item::NoFrameGen) => {
+            let on = menu::no_fg_on(s);
+            let note = if larp_gpu::dlssfg::hard_disabled() {
+                "Hard-disabled by LARP_NO_FRAME_GEN=1: 0 generated frames, no FG hooks loaded.".to_owned()
+            } else {
+                "Applies immediately and writes settings.ini.".to_owned()
+            };
+            (
+                menu::NO_FG_LABEL.to_owned(),
+                menu::NO_FG_ABOUT.to_owned(),
+                vec![
+                    (t("menu.choice.off").to_owned(), !on),
+                    (t("menu.choice.on").to_owned(), on),
+                ],
+                vec![note],
+            )
+        }
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
@@ -738,7 +881,8 @@ fn view(s: &State) -> View {
     };
     View {
         chinese,
-        title: t("look.title").to_owned(),
+        title: format!("KESTREL {}", larp_gpu::overlay::build_version()),
+        status_line: menu::live_header_summary(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1357,8 +1501,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // The title and the tabs.
+    // The title, live status summary, and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    let status_font = (BODY_FACE, geo.px(21.0), 400);
+    let fitted_status = c.fitted(&v.status_line, status_font, geo.s(1320.0));
+    c.text_right(geo.x(1887.0), geo.y(45.0), &fitted_status, status_font, IVORY);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1637,7 +1784,8 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "LEONIDA AMD".into(),
+            title: "KESTREL v1.3".into(),
+            status_line: "Series X | 3440x1440 | FSR Quality (2288x960) | MVFG 2x Hor+ LightRT".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],

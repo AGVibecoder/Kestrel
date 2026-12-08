@@ -7,7 +7,7 @@ New-Item -ItemType Directory -Force out | Out-Null
 @"
 using System.Reflection;
 [assembly: AssemblyTitle("Kestrel Launcher")]
-[assembly: AssemblyProduct("Kestrel Devbuild")]
+[assembly: AssemblyProduct("Kestrel")]
 [assembly: AssemblyCompany("AGVibecoder")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("$Version")]
