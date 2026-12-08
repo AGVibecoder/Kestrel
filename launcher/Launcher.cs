@@ -30,7 +30,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v1.3.5";
+        public const string Version = "v1.3.6";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -569,6 +569,7 @@ namespace GameLauncher
             foot.Children.Add(RailLink("Install folder", delegate { OpenExplorer(_appDir); }));
             foot.Children.Add(RailLink("Play log", delegate { OpenLog(); }));
             foot.Children.Add(RailLink("Zip logs for a report", delegate { RunZipLogs(); }));
+            foot.Children.Add(RailLink("Report a problem on GitHub", delegate { ShowIssueReport(); }));
             foot.Children.Add(RailLink("Edit controls.ini", delegate { OpenInEditor(_controlsIni); }));
 
             foot.Children.Add(new Border { Height = 1, Background = Pal.Line, Margin = new Thickness(0, 12, 0, 12) });
@@ -2862,6 +2863,347 @@ namespace GameLauncher
             {
                 Message("Zipping the logs failed: " + ex.Message);
             }
+        }
+
+        private sealed class IssueLog
+        {
+            public string Name;
+            public string Text;
+            public DateTime Modified;
+        }
+
+        private List<IssueLog> ReadIssueLogs()
+        {
+            var found = new List<IssueLog>();
+            string logsDir = System.IO.Path.Combine(_appDir, "logs");
+            try
+            {
+                if (Directory.Exists(logsDir))
+                {
+                    foreach (string path in Directory.GetFiles(logsDir, "*.log"))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(path);
+                            string raw;
+                            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                            {
+                                long start = Math.Max(0, stream.Length - 65536);
+                                stream.Position = start;
+                                using (var reader = new StreamReader(stream, Encoding.UTF8, true)) raw = reader.ReadToEnd();
+                            }
+                            found.Add(new IssueLog { Name = "logs/" + info.Name, Text = SanitizeIssueLog(raw), Modified = info.LastWriteTimeUtc });
+                        }
+                        catch { }
+                    }
+                }
+
+                string dataDir = System.IO.Path.Combine(_appDir, "data");
+                if (Directory.Exists(dataDir))
+                {
+                    foreach (string subDir in Directory.GetDirectories(dataDir))
+                    {
+                        string path = System.IO.Path.Combine(subDir, "crashes.log");
+                        if (!File.Exists(path)) continue;
+                        try
+                        {
+                            var info = new FileInfo(path);
+                            string raw;
+                            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                            {
+                                long start = Math.Max(0, stream.Length - 65536);
+                                stream.Position = start;
+                                using (var reader = new StreamReader(stream, Encoding.UTF8, true)) raw = reader.ReadToEnd();
+                            }
+                            found.Add(new IssueLog { Name = "data/" + info.Directory.Name + "/crashes.log", Text = SanitizeIssueLog(raw), Modified = info.LastWriteTimeUtc });
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            found.Sort(delegate(IssueLog a, IssueLog b) { return b.Modified.CompareTo(a.Modified); });
+            return found;
+        }
+
+        private static string SanitizeIssueLog(string text)
+        {
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(profile))
+                text = Regex.Replace(text, Regex.Escape(profile), "<user>", RegexOptions.IgnoreCase);
+            string user = Environment.UserName;
+            if (!string.IsNullOrEmpty(user))
+            {
+                text = Regex.Replace(text, Regex.Escape("C:\\Users\\" + user), "C:\\Users\\<user>", RegexOptions.IgnoreCase);
+                text = Regex.Replace(text, Regex.Escape("C:/Users/" + user), "C:/Users/<user>", RegexOptions.IgnoreCase);
+            }
+            return text;
+        }
+
+        private static string FindIssueErrorCodes(List<IssueLog> logs)
+        {
+            var codes = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var codePattern = new Regex(@"(?i)\b(?:0x[0-9a-f]{8}|-\d{7,})\b");
+            foreach (var log in logs)
+            {
+                foreach (string line in log.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (!Regex.IsMatch(line, @"(?i)\b(code|error|failed|crash|closed|hresult|exit|exception|assert|status)\b")) continue;
+                    foreach (Match match in codePattern.Matches(line))
+                    {
+                        if (seen.Add(match.Value)) codes.Add(match.Value);
+                    }
+                }
+            }
+            return codes.Count == 0 ? "No error code was detected in the available logs." : string.Join(", ", codes.ToArray());
+        }
+
+        private static string FindIssueFps(List<IssueLog> logs)
+        {
+            var summary = new Regex(@"(?i)fps:\s*min=\s*([0-9]+(?:\.[0-9]+)?)\s+avg=\s*([0-9]+(?:\.[0-9]+)?)\s+max=\s*([0-9]+(?:\.[0-9]+)?)");
+            var sample = new Regex(@"(?i)\bfps=\s*([0-9]+(?:\.[0-9]+)?)");
+            var playSample = new Regex(@"(?i)\b([0-9]+(?:\.[0-9]+)?)\s+fps,");
+            foreach (var log in logs)
+            {
+                bool diagnostic = log.Name.StartsWith("logs/diag-", StringComparison.OrdinalIgnoreCase);
+                bool play = string.Equals(log.Name, "logs/play.log", StringComparison.OrdinalIgnoreCase);
+                if (!diagnostic && !play) continue;
+                string[] lines = log.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = lines.Length - 1; i >= 0; i--)
+                {
+                    Match m = diagnostic ? summary.Match(lines[i]) : Match.Empty;
+                    if (m.Success) return m.Groups[2].Value + " FPS average (latest diagnostic summary)";
+                    m = diagnostic ? sample.Match(lines[i]) : playSample.Match(lines[i]);
+                    if (m.Success) return m.Groups[1].Value + (diagnostic ? " FPS (latest diagnostic sample)" : " FPS (last play-log sample)");
+                }
+            }
+            return "Not recorded in available logs";
+        }
+
+        private static string BuildIssueLogExcerpt(List<IssueLog> logs)
+        {
+            var sb = new StringBuilder();
+                const int maxChars = 650;
+            foreach (var log in logs)
+            {
+                string text = log.Text.Trim();
+                if (text.Length == 0) continue;
+                string block = "--- " + log.Name + " ---\n" + text + "\n";
+                int remaining = maxChars - sb.Length;
+                if (remaining <= 0) break;
+                if (block.Length > remaining)
+                {
+                    int keep = Math.Max(0, remaining - 40);
+                    block = "--- " + log.Name + " (tail, shortened) ---\n" + text.Substring(Math.Max(0, text.Length - keep)) + "\n";
+                }
+                sb.Append(block);
+                if (sb.Length >= maxChars) break;
+            }
+            return sb.ToString().Trim();
+        }
+
+        private string CreateIssueLogZip()
+        {
+            if (!File.Exists(_appExe)) return null;
+            string logsDir = System.IO.Path.Combine(_appDir, "logs");
+            DateTime started = DateTime.UtcNow.AddSeconds(-1);
+            try
+            {
+                Directory.CreateDirectory(logsDir);
+                using (var p = Process.Start(new ProcessStartInfo
+                {
+                    FileName = _appExe,
+                    Arguments = "zip-logs",
+                    WorkingDirectory = _appDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                }))
+                {
+                    if (p == null || !p.WaitForExit(10000)) return null;
+                }
+                string newest = null;
+                DateTime newestAt = started;
+                foreach (string path in Directory.GetFiles(logsDir, "larp-logs-*.zip"))
+                {
+                    DateTime at = File.GetLastWriteTimeUtc(path);
+                    if (at >= newestAt) { newest = path; newestAt = at; }
+                }
+                return newest;
+            }
+            catch { return null; }
+        }
+
+        private void ShowIssueReport()
+        {
+            var logs = ReadIssueLogs();
+            var dialog = new Window
+            {
+                Title = "Report a problem to GitHub",
+                Owner = this,
+                Width = 620,
+                Height = 650,
+                MinWidth = 540,
+                MinHeight = 560,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                ResizeMode = ResizeMode.CanResize,
+                Background = Pal.Bg,
+                Foreground = Pal.Text,
+                FontFamily = Pal.Ui,
+                FontSize = 13
+            };
+
+            var root = new DockPanel { Margin = new Thickness(24) };
+            var footer = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 16, 0, 0) };
+            DockPanel.SetDock(footer, Dock.Bottom);
+            root.Children.Add(footer);
+            var cancel = new Button { Content = "Cancel", MinWidth = 100, Height = 38, Margin = new Thickness(0, 0, 10, 0), Padding = new Thickness(14, 0, 14, 0), Background = Pal.Panel, Foreground = Pal.Text, BorderBrush = Pal.Line };
+            cancel.Click += delegate { dialog.Close(); };
+            footer.Children.Add(cancel);
+            var open = new Button { Content = "Continue to GitHub", MinWidth = 160, Height = 38, Padding = new Thickness(14, 0, 14, 0), Background = Pal.Red, Foreground = Brushes.White, BorderBrush = Pal.Red };
+            footer.Children.Add(open);
+
+            var fields = new StackPanel();
+            var scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = fields };
+            root.Children.Add(scroll);
+            fields.Children.Add(new TextBlock { Text = "Tell us what happened", FontFamily = Pal.Heavy, FontSize = 22, Foreground = Pal.Text, Margin = new Thickness(0, 0, 0, 8) });
+            fields.Children.Add(new TextBlock
+            {
+                Text = "Add a short title and explain what happened. Launcher version, engine build, detected error codes, and FPS from diagnostics are added automatically when available. You don't need to type error codes.",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = Pal.Muted,
+                Margin = new Thickness(0, 0, 0, 16)
+            });
+
+            fields.Children.Add(new TextBlock { Text = "Issue title", Foreground = Pal.Text, Margin = new Thickness(0, 0, 0, 5) });
+            var title = Box("");
+            title.MaxLength = 120;
+            title.ToolTip = "Short summary of the problem";
+            fields.Children.Add(title);
+
+            fields.Children.Add(new TextBlock { Text = "What happened?", Foreground = Pal.Text, Margin = new Thickness(0, 14, 0, 5) });
+            var explanation = new TextBox
+            {
+                Height = 125,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = Pal.Input,
+                Foreground = Pal.Text,
+                CaretBrush = Brushes.White,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10),
+                FontSize = 13,
+                MaxLength = 1400
+            };
+            fields.Children.Add(explanation);
+
+            string fpsFound = FindIssueFps(logs);
+            fields.Children.Add(new TextBlock { Text = "FPS", Foreground = Pal.Text, Margin = new Thickness(0, 14, 0, 5) });
+            var fps = Box(fpsFound == "Not recorded in available logs" ? "" : fpsFound);
+            fps.MaxLength = 80;
+            fields.Children.Add(fps);
+            fields.Children.Add(new TextBlock
+            {
+                Text = fpsFound == "Not recorded in available logs"
+                    ? "FPS wasn't recorded in the available logs. Enter an approximate FPS if you know it, or leave this blank."
+                    : "Filled from the latest diagnostic log; edit it if you want to report a different moment.",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = Pal.Dim,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+
+            var includeLogs = new CheckBox
+            {
+                Content = "Include recent launcher/game logs",
+                IsChecked = false,
+                Foreground = Pal.Text,
+                Margin = new Thickness(0, 16, 0, 4)
+            };
+            fields.Children.Add(includeLogs);
+            fields.Children.Add(new TextBlock
+            {
+                Text = "The excerpt is pasted into the draft and your Windows account name is removed. A sanitized ZIP (logs, crash details, and settings) is also generated so you can attach it to the draft. Review both before submitting; other file paths may remain.",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = Pal.Dim
+            });
+
+            open.Click += delegate
+            {
+                string titleText = title.Text.Trim();
+                string explanationText = explanation.Text.Trim();
+                if (titleText.Length == 0)
+                {
+                    Message("Add a short title for the issue first.");
+                    title.Focus();
+                    return;
+                }
+                if (explanationText.Length == 0)
+                {
+                    Message("Please explain what happened so we can understand the report.");
+                    explanation.Focus();
+                    return;
+                }
+
+                var body = new StringBuilder();
+                body.AppendLine("### What happened");
+                body.AppendLine(explanationText);
+                body.AppendLine();
+                body.AppendLine("### Launcher and build");
+                body.AppendLine("Launcher version: " + _localVersion);
+                body.AppendLine("Launcher build: " + BuildBadge());
+                string engineBuild = "Not available";
+                try
+                {
+                    var engineInfo = FileVersionInfo.GetVersionInfo(_appExe);
+                    engineBuild = string.IsNullOrWhiteSpace(engineInfo.ProductVersion) ? engineInfo.FileVersion : engineInfo.ProductVersion;
+                }
+                catch { }
+                body.AppendLine("Engine build: " + engineBuild);
+                body.AppendLine();
+                body.AppendLine("### FPS");
+                body.AppendLine(string.IsNullOrWhiteSpace(fps.Text) ? "Not provided / not recorded." : fps.Text.Trim());
+                body.AppendLine();
+                body.AppendLine("### Error codes detected from logs");
+                body.AppendLine(FindIssueErrorCodes(logs));
+
+                string logZip = null;
+                if (includeLogs.IsChecked == true)
+                {
+                    logZip = CreateIssueLogZip();
+                    string excerpt = BuildIssueLogExcerpt(logs);
+                    body.AppendLine();
+                    body.AppendLine("### Recent logs (excerpt)");
+                    body.AppendLine("```text");
+                    body.AppendLine(excerpt.Length == 0 ? "No log files were found." : excerpt);
+                    body.AppendLine("```");
+                    body.AppendLine();
+                    body.AppendLine(logZip == null
+                        ? "The launcher could not create a log ZIP. The excerpt above is included; attach a ZIP using the existing 'Zip logs for a report' button if needed."
+                        : "The launcher created a sanitized log ZIP. Attach it to this GitHub draft from the app's logs folder.");
+                }
+
+                string encodedTitle = Uri.EscapeDataString(titleText);
+                string encodedBody = Uri.EscapeDataString(body.ToString());
+                if (encodedTitle.Length + encodedBody.Length + 100 > 7000)
+                {
+                    Message("This report is too long to open as a GitHub draft. Shorten the explanation or uncheck the log excerpt, then try again.");
+                    return;
+                }
+                string url = "https://github.com/" + Brand.Repo + "/issues/new?title=" + encodedTitle + "&body=" + encodedBody;
+                try
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                    if (logZip != null) OpenExplorer(System.IO.Path.GetDirectoryName(logZip));
+                    dialog.Close();
+                }
+                catch (Exception ex) { Message("Could not open the GitHub issue draft: " + ex.Message); }
+            };
+
+            dialog.Content = root;
+            dialog.ShowDialog();
         }
 
         // ---------------------------------------------------------------- GitHub auto-updater
