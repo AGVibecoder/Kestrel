@@ -53,7 +53,7 @@ uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 20
 // or null view read as a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node
 // address and page-faulted or hung the GPU at the world's first frames.
 static const uint SHIFT_STRUCTURE = 0x80u;
-bool shows_structure(uint slot) { return slot < TITLE_LIMIT && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
+bool shows_structure(uint slot) { return slot < 606782u && view_shifts.Load<uint>(slot * 4) == SHIFT_STRUCTURE; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
