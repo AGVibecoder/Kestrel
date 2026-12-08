@@ -2492,6 +2492,19 @@ namespace GameLauncher
             return t;
         }
 
+        // The engine reads LARP_UPSCALER_SCALE as a number; the launcher stores the mode's name.
+        private static string UpscalerScaleValue(string mode)
+        {
+            string m = (mode ?? "").Trim().ToLowerInvariant();
+            if (m == "native") return "1.0";
+            if (m == "ultra quality") return "0.77";
+            if (m == "quality") return "0.6667";
+            if (m == "balanced") return "0.58";
+            if (m == "performance") return "0.5";
+            if (m == "ultra performance") return "0.3333";
+            return mode;
+        }
+
         private static void SetIf(ProcessStartInfo psi, string variable, string value)
         {
             if (!string.IsNullOrWhiteSpace(value) && value != Opts.InGame) psi.EnvironmentVariables[variable] = value;
@@ -2572,7 +2585,7 @@ namespace GameLauncher
             if (Get("hor_plus") != "1") env["LARP_HOR_PLUS"] = "0";
 
             SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
-            SetIf(psi, "LARP_UPSCALER_SCALE", Get("upscaler_mode"));
+            SetIf(psi, "LARP_UPSCALER_SCALE", UpscalerScaleValue(Get("upscaler_mode")));
             SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
             SetIf(psi, "LARP_FRAME_GENERATION", Get("frame_generation"));
             SetIf(psi, "LARP_FRAME_GENERATOR", Get("frame_generator"));
