@@ -108,7 +108,7 @@ namespace GameLauncher
             Add("display_mode", "Display mode", Kind.Choice, "borderless",
                 "Borderless is a window the size of the screen: quick to alt-tab out of.",
                 C("Borderless", "borderless"), C("Fullscreen", "fullscreen"), C("Windowed", "windowed"));
-            Add("fps", "Frame rate cap", Kind.Choice, "60",
+            Add("fps", "Frame rate cap", Kind.Choice, "off",
                 "The game's own frame rate target. Off uncaps the frame rate (uses the engine's 240 fps ceiling).",
                 C("Off", "off"), C("120 fps", "120"), C("60 fps", "60"), C("40 fps", "40"), C("30 fps", "30"));
             Toggle("vsync", "V-Sync", false, "No tearing; caps the frame rate at the screen's refresh rate.");
@@ -1002,7 +1002,11 @@ namespace GameLauncher
                     list.Children.Add(SettingRow(Opts.Get(key), false));
                 }
                 if (_settingsTab == "graphics") list.Children.Add(WarningsBlock());
-                if (_settingsTab == "game") list.Children.Add(FolderCheck());
+                if (_settingsTab == "game")
+                {
+                    list.Children.Add(FolderCheck());
+                    list.Children.Add(SavefilesCard());
+                }
             }
             var scroll = new ScrollViewer { Content = list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 0, 8, 0) };
             Grid.SetRow(scroll, 2);
@@ -1884,14 +1888,140 @@ namespace GameLauncher
             return dir.Length > 0 && File.Exists(System.IO.Path.Combine(dir, Brand.TitleExe)) && File.Exists(_appExe);
         }
 
+        // ---------------------------------------------------------------- savefile transfer
+
+        private string SavesDir() { return System.IO.Path.Combine(_appDir, "data", "7952987A", "saves"); }
+
+        private static string StandaloneSavesDir()
+        {
+            return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "larp", "7952987A", "saves");
+        }
+
+        private static string FindSavesDir(string picked, out string siblingIni)
+        {
+            siblingIni = null;
+            if (string.IsNullOrWhiteSpace(picked) || !Directory.Exists(picked)) return null;
+            string p = picked.TrimEnd('\\', '/');
+            string[] candidates = {
+                System.IO.Path.Combine(p, "data", "7952987A", "saves"),
+                System.IO.Path.Combine(p, "7952987A", "saves"),
+                System.IO.Path.Combine(p, "saves")
+            };
+            foreach (string candidate in candidates)
+            {
+                if (!Directory.Exists(candidate)) continue;
+                string parent = System.IO.Path.GetDirectoryName(candidate);
+                string ini = System.IO.Path.Combine(parent, "settings.ini");
+                if (File.Exists(ini)) siblingIni = ini;
+                return candidate;
+            }
+            if (string.Equals(System.IO.Path.GetFileName(p), "saves", StringComparison.OrdinalIgnoreCase))
+            {
+                string parent = System.IO.Path.GetDirectoryName(p);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    string ini = System.IO.Path.Combine(parent, "settings.ini");
+                    if (File.Exists(ini)) siblingIni = ini;
+                }
+                return p;
+            }
+            return null;
+        }
+
+        private static void CopyDirectory(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (string file in Directory.GetFiles(source))
+                File.Copy(file, System.IO.Path.Combine(destination, System.IO.Path.GetFileName(file)), true);
+            foreach (string child in Directory.GetDirectories(source))
+                CopyDirectory(child, System.IO.Path.Combine(destination, System.IO.Path.GetFileName(child)));
+        }
+
+        private void ImportSavesFromFolder(string picked)
+        {
+            if (IsEngineRunning()) { Message("Close the game before importing savefiles."); return; }
+            string siblingIni;
+            string source = FindSavesDir(picked, out siblingIni);
+            if (source == null)
+            {
+                Message("Could not find a saves folder. Pick an old Kestrel install, its data\\7952987A\\saves folder, or %LOCALAPPDATA%\\larp\\7952987A\\saves.");
+                return;
+            }
+            string destination = SavesDir();
+            if (string.Equals(System.IO.Path.GetFullPath(source).TrimEnd('\\'), System.IO.Path.GetFullPath(destination).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                Message("That is already this install's saves folder."); return;
+            }
+            try
+            {
+                int count = Directory.GetFiles(source, "*", SearchOption.AllDirectories).Length;
+                if (count == 0) { Message("The selected saves folder is empty."); return; }
+                string backup = "";
+                if (Directory.Exists(destination) && Directory.GetFiles(destination, "*", SearchOption.AllDirectories).Length > 0)
+                {
+                    backup = System.IO.Path.Combine(_appDir, "data", "7952987A", "saves.backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+                    Directory.Move(destination, backup);
+                }
+                CopyDirectory(source, destination);
+                bool copyIni = false;
+                if (siblingIni != null)
+                    copyIni = MessageBox.Show(this, "Imported " + count + " save file(s)." + (backup.Length > 0 ? "\nExisting saves were backed up to:\n" + backup : "") + "\n\nAlso copy the in-game settings.ini?", Brand.Name + " — Import Savefile", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes;
+                if (copyIni)
+                {
+                    string destIni = System.IO.Path.Combine(_appDir, "data", "7952987A", "settings.ini");
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destIni));
+                    File.Copy(siblingIni, destIni, true);
+                }
+                Message("Imported " + count + " save file(s)." + (backup.Length > 0 ? "\nPrevious saves are backed up in:\n" + backup : ""));
+            }
+            catch (Exception ex) { Message("Could not import savefiles:\n\n" + ex.Message); }
+        }
+
+        private UIElement SavefilesCard()
+        {
+            string saves = SavesDir();
+            string summary = "No savefiles in this install yet.";
+            try
+            {
+                if (Directory.Exists(saves))
+                {
+                    int count = Directory.GetFiles(saves, "*", SearchOption.AllDirectories).Length;
+                    summary = count == 0 ? "Saves folder exists but is empty." : "Current saves: " + count + " file(s) in data\\7952987A\\saves.";
+                }
+            }
+            catch { summary = "Save folder: data\\7952987A\\saves."; }
+            var stack = new StackPanel { Margin = new Thickness(14, 2, 10, 2) };
+            stack.Children.Add(new TextBlock { Text = "Transfer savefiles from another build", FontFamily = Pal.Semi, FontSize = 14, Foreground = Pal.Text });
+            stack.Children.Add(new TextBlock { Text = summary, FontSize = 12, Foreground = Pal.Muted, Margin = new Thickness(0, 4, 0, 8) });
+            stack.Children.Add(new TextBlock
+            {
+                Text = "Choose an old Kestrel/launcher install folder or its data\\7952987A\\saves folder. For standalone larp, use %LOCALAPPDATA%\\larp\\7952987A\\saves. Existing saves are backed up automatically before importing; you can also copy the old in-game settings.ini.",
+                FontSize = 11.5, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10)
+            });
+            var actions = new WrapPanel();
+            actions.Children.Add(PresetPill("Import saves from folder...", false, delegate
+            {
+                using (var dlg = new WinForms.FolderBrowserDialog())
+                {
+                    dlg.Description = "Pick an old install folder or its saves folder";
+                    dlg.ShowNewFolderButton = false;
+                    if (dlg.ShowDialog() == WinForms.DialogResult.OK) ImportSavesFromFolder(dlg.SelectedPath);
+                }
+            }));
+            actions.Children.Add(PresetPill("Open saves folder", false, delegate { try { Directory.CreateDirectory(saves); OpenExplorer(saves); } catch { } }));
+            stack.Children.Add(actions);
+            return new Border { Background = Pal.Panel, BorderBrush = Pal.Line, BorderThickness = new Thickness(1), Padding = new Thickness(4, 12, 4, 12), Margin = new Thickness(0, 12, 0, 0), Child = stack };
+        }
+
         // ---------------------------------------------------------------- setup & presets
 
         private static readonly string[][] Recommended =
         {
             new[] { "console", "Xbox Series X" },
             new[] { "display_mode", "borderless" },
-            new[] { "fps", "60" },
+            new[] { "fps", "off" },
             new[] { "vsync", "0" },
+            new[] { "hor_plus", "1" },
             new[] { "hdr", "0" },
             new[] { "upscaler", "fsr" },
             new[] { "upscaler_mode", "quality" },
@@ -1919,8 +2049,9 @@ namespace GameLauncher
         {
             new[] { "console", "Xbox Series X" },
             new[] { "display_mode", "borderless" },
-            new[] { "fps", "60" },
+            new[] { "fps", "off" },
             new[] { "vsync", "0" },
+            new[] { "hor_plus", "1" },
             new[] { "hdr", "0" },
             new[] { "upscaler", "fsr" },
             new[] { "upscaler_mode", "quality" },
