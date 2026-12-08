@@ -26,12 +26,12 @@ namespace GameLauncher
 {
     internal static class Brand
     {
-        public const string Name = "Leonida AMD";
+        public const string Name = "Kestrel";
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v1.0";
-        public const string AssetName = "Kestrel-Devbuild-Portable.exe";
+        public const string Version = "v1.3.5";
+        public const string AssetName = "Kestrel-Setup.exe";
     }
 
     public class Program
@@ -498,6 +498,19 @@ namespace GameLauncher
                 VerticalAlignment = VerticalAlignment.Top
             };
             Panel.SetZIndex(row, 50);
+            _updateLink = new TextBlock
+            {
+                Text = "Check for updates",
+                FontSize = 12.5,
+                Foreground = Pal.Muted,
+                Margin = new Thickness(0, 0, 14, 0),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _updateLink.MouseEnter += delegate { if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Text; };
+            _updateLink.MouseLeave += delegate { if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Muted; };
+            _updateLink.MouseLeftButtonUp += delegate { OnUpdateLinkClicked(); };
+            row.Children.Add(_updateLink);
             row.Children.Add(CaptionButton("M 0,5 L 10,5", false, delegate { WindowState = WindowState.Minimized; }));
             row.Children.Add(CaptionButton("M 0,0 L 10,10 M 10,0 L 0,10", true, delegate { Close(); }));
             return row;
@@ -556,26 +569,6 @@ namespace GameLauncher
             foot.Children.Add(RailLink("Play log", delegate { OpenLog(); }));
             foot.Children.Add(RailLink("Zip logs for a report", delegate { RunZipLogs(); }));
             foot.Children.Add(RailLink("Edit controls.ini", delegate { OpenInEditor(_controlsIni); }));
-
-            _updateLink = new TextBlock
-            {
-                Text = "Check for updates",
-                FontSize = 12.5,
-                Foreground = Pal.Muted,
-                Margin = new Thickness(0, 6, 0, 3),
-                Cursor = Cursors.Hand,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
-            _updateLink.MouseEnter += delegate
-            {
-                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Text;
-            };
-            _updateLink.MouseLeave += delegate
-            {
-                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Muted;
-            };
-            _updateLink.MouseLeftButtonUp += delegate { OnUpdateLinkClicked(); };
-            foot.Children.Add(_updateLink);
 
             foot.Children.Add(new Border { Height = 1, Background = Pal.Line, Margin = new Thickness(0, 12, 0, 12) });
             foot.Children.Add(new TextBlock { Text = "Built on an AMD system", FontSize = 11.5, Foreground = Pal.Muted });

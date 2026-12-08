@@ -793,7 +793,7 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![span(1, "KESTREL", Tone::Heading), span(10, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
@@ -1018,6 +1018,7 @@ fn show_classic(s: &State) {
     let top = s.menu.top[page];
     let mut rows = Vec::new();
     rows.push(title_row(page));
+    rows.push(row(Band::Plain, vec![span(1, overlay::short_live_status(), Tone::Dim)]));
     let about_page = match page {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
         _ => larp_core::i18n::text("menu.page_about.untested"),

@@ -87,6 +87,29 @@ pub struct Panel {
     pub rows: Vec<Row>,
 }
 
+/// A short live graphics summary for the F1 and F2 overlays.
+pub fn short_live_status() -> String {
+    let upscaler = match crate::dlss::upscaler() {
+        crate::dlss::DLSS => "DLSS",
+        crate::dlss::FSR => "FSR",
+        crate::dlss::DITTO => "DittoSR",
+        _ => "Native",
+    };
+    let each = crate::dlssfg::generated_each();
+    let frame_gen = if each > 0 {
+        let name = crate::dlssfg::running().map_or("FG", |g| g.name());
+        format!("{name} {}x", each + 1)
+    } else {
+        "FG Off".to_owned()
+    };
+    let rt = if std::env::var("LARP_NO_RT").ok().as_deref().is_some_and(|v| v.trim() == "1") {
+        "RT Off"
+    } else {
+        "RT On"
+    };
+    format!("{rt} | {upscaler} | {frame_gen}")
+}
+
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).

@@ -738,7 +738,7 @@ fn view(s: &State) -> View {
     };
     View {
         chinese,
-        title: t("look.title").to_owned(),
+        title: format!("KESTREL  {}", t("look.title")),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1359,6 +1359,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    c.text(geo.x(33.0), geo.y(69.0), &larp_gpu::overlay::short_live_status(), (BODY_FACE, geo.px(19.0), 400), WHITE);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown

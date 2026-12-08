@@ -320,6 +320,8 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            rows.push(line("KESTREL", &crate::overlay::short_live_status(), Tone::Heading));
+            rows.push(line("KESTREL", "", Tone::Heading));
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
