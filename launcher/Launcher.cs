@@ -507,6 +507,7 @@ namespace GameLauncher
                 Cursor = Cursors.Hand,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            WindowChrome.SetIsHitTestVisibleInChrome(_updateLink, true);
             _updateLink.MouseEnter += delegate { if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Text; };
             _updateLink.MouseLeave += delegate { if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Muted; };
             _updateLink.MouseLeftButtonUp += delegate { OnUpdateLinkClicked(); };
