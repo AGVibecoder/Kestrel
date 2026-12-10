@@ -1,5 +1,5 @@
 [build]
-rustflags = ["-C", "target-cpu=native"]
+rustflags = []
 
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the

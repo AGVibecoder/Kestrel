@@ -1,6 +1,6 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! Flags from 1.3.5 default to ON (`<FLAG>=0` to disable); newer 1.3.6+
+//! speculative flags default to OFF (`<FLAG>=1` to enable).
 
 use std::sync::OnceLock;
 
@@ -9,6 +9,16 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
         let on = std::env::var_os(var)
             .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"));
+        tracing::info!(on, "perf: {label} ({var})");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn env_bool_off(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = std::env::var_os(var)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -117,7 +127,7 @@ pub(crate) fn opt_bufobj_diff() -> bool {
 #[inline]
 pub(crate) fn opt_early_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_off(
         &ON,
         "LARP_OPT_EARLY_COPY",
         "single-pass early copy-queue kick at submission start",
@@ -127,7 +137,7 @@ pub(crate) fn opt_early_copy() -> bool {
 #[inline]
 pub(crate) fn opt_pre_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_off(
         &ON,
         "LARP_OPT_PRE_COPY",
         "async pre-submission copy-queue kick when staged uploads reach threshold",
@@ -150,7 +160,7 @@ pub(crate) fn pre_copy_threshold() -> usize {
 #[inline]
 pub(crate) fn opt_draw_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_off(
         &ON,
         "LARP_OPT_DRAW_FAST",
         "deduped descriptor seqlock reads, cached static layout shape, and PSO keep fast path",
@@ -160,7 +170,7 @@ pub(crate) fn opt_draw_fast() -> bool {
 #[inline]
 pub(crate) fn opt_barrier_dedup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_off(
         &ON,
         "LARP_OPT_BARRIER_DEDUP",
         "deduplicate and coalesce redundant D3D12_GLOBAL_BARRIERs per BarrierX call",

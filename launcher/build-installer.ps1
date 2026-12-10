@@ -1,12 +1,12 @@
 $ErrorActionPreference = 'Stop'
 $l = 'D:\vilauncher\repos\kestrel-devbuild\launcher'
-$srcRoot = 'D:\vilauncher\Kestrel Devbuild'
-$outExe = 'D:\vilauncher\Kestrel-Devbuild-Setup.exe'
+$srcRoot = 'D:\vilauncher\Kestrel v1.3.8'
+$outExe = 'D:\vilauncher\Kestrel-Setup.exe'
 $wpf = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF'
 $fw = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
 
 # 1. Build fresh Kestrel Launcher.exe first
-& "$l\build.ps1"
+& "$l\build.ps1" -Version '1.3.8.0'
 if ($LASTEXITCODE -ne 0) { throw "Launcher build failed with exit $LASTEXITCODE" }
 
 # 2. Build Installer stub exe
@@ -39,7 +39,10 @@ foreach ($f in @('launcher.ico', 'controls.example.ini', 'LICENSE.txt', 'NOTICE.
     $p = Join-Path $srcRoot $f
     if (Test-Path $p) { Copy-Item $p (Join-Path $stage $f) }
 }
-foreach ($f in @('kestrel.exe', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+$cargoBin = 'D:\vilauncher\repos\kestrel-devbuild\target\release\larp.exe'
+if (-not (Test-Path $cargoBin)) { throw "Missing compiled binary: $cargoBin" }
+Copy-Item $cargoBin "$stage\bin\kestrel.exe" -Force
+foreach ($f in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
     $p = Join-Path "$srcRoot\bin" $f
     if (Test-Path $p) { Copy-Item $p (Join-Path "$stage\bin" $f) }
 }
