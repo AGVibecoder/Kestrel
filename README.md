@@ -11,7 +11,40 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 3. Check **Resolution** and choose **Finish setup**, then **Play**. Kestrel selects the primary display resolution when it matches a listed size. Use **Next** for advanced setup.
 4. Let the initial shader and pipeline preparation finish. Cache creation can take several minutes. Some game states can still require more work later.
 
-New installations start with Recommended AMD, including borderless display, FSR Quality, built-in 2× frame generation, full textures, neural rendering off and Compile all. Existing installations retain saved preferences. The **No FG / No upscaling** preset keeps Recommended settings and the selected resolution, disables frame generation and requests 1:1 native AA. The AA pass can still identify itself as FSR Native. Native rendering needs more GPU memory than Quality mode.
+## Recommended AMD settings
+
+**Start with Recommended AMD and check your resolution.** On a fresh install, Kestrel applies this preset automatically. After selecting your game folder, most players only need to confirm that **Resolution** matches their display.
+
+Upgrading keeps your saved settings. To apply the preset, open **Graphics → Quick presets → Recommended AMD**. Your selected resolution stays the same.
+
+| Setting | Recommended value |
+|---|---|
+| Console | Xbox Series X |
+| Resolution | Your display’s native resolution |
+| Display mode | Borderless |
+| Frame rate cap, V-Sync and HDR | Off |
+| Ultrawide view (Hor+) | On automatically for displays wider than 16:9 |
+| Upscaler | AMD FSR |
+| Upscaler quality | Quality |
+| Sharpening | 1 |
+| Frame generation | 2× |
+| Frame generator | Built-in MVFG |
+| Keep the HUD sharp | On |
+| Texture detail | Full |
+| Exposure | 0.0 |
+| Ray tracing | On |
+| Light RT & Volumetrics | Off |
+| Neural rendering | Off |
+| Shader compiling | Compile all |
+| Compile threads | High |
+| Anti-hitch shader wait | Off |
+| Stream budget | Default |
+| High FPS tweaks | Off |
+| Draw distance, small-object culling, grass, trees, vehicle bias, vehicle HD and particles | Set in game |
+
+Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Applying the preset leaves these two switches unchanged.
+
+**Prefer full-resolution rendering?** Choose **No FG / No upscaling**. It keeps the other Recommended settings, disables frame generation and requests 1:1 rendering with anti-aliasing. The overlay can show **FSR Native** because FSR still handles anti-aliasing. This mode needs more VRAM than FSR Quality.
 
 ## Hardware and troubleshooting
 
