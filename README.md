@@ -1,38 +1,39 @@
-# Kestrel
+# Kestrel 1.3.10.7
 
-High-performance Xbox Series X translation runtime and desktop launcher with AMD RDNA 1–4 stability fixes, HUDless MVFG frame generation, and customizable graphics presets.
+Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
----
+**[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
 
-## Before You Play — Important Things to Keep in Mind
+## First launch
 
-- **No Game Files Included:** `Kestrel-Setup.exe` contains only the Kestrel launcher and engine/runtime files. You must provide your own game files.
-- **First-Launch Pipeline Compilation & Possible `0x887A0006` Crash:**
-  - On a brand-new install (empty shader cache), Kestrel pre-compiles ~60k–80k pipelines at startup and grows to ~160k–180k total once you load into the world so gameplay runs without shader-compilation hitches.
-  - Compiling shaders live for the very first time can occasionally trip Windows' default 2-second GPU timeout (`0x887A0006`). **If it crashes on your first launch, simply run it again** — everything compiled up to that point is already saved in `cache\`, so the next launch loads right past it.
-- **Upgrading from `v1.3.6` or an Earlier `v1.3.8` Build:**
-  - Delete your existing `<Kestrel folder>\cache\pipelines` directory **once** before launching so stale pipeline blobs from earlier builds are rebuilt cleanly for your GPU. Your saves (`data\7952987A\saves\`), `settings.ini`, and custom `presets\` are preserved.
-- **Pagefile & High Memory Usage:**
-  - The process uses ~14 GB RAM working set (~28 GB commit in-world) and ~12–13.5 GB VRAM. Keep your Windows pagefile **only on your fastest NVMe SSD** and disable pagefiles on slower HDDs/SSDs. *(Disclaimer: if your fastest drive is not your Windows drive, disabling the pagefile on your Windows drive disables Windows crash dumps — change it back afterward if needed.)*
-- **Reduce Background Windows Defender Stutters (Optional):**
-  - Running this in an Administrator PowerShell keeps Windows Defender fully active while capping scheduled scans to 30% CPU at low priority so background scans don't cause in-game stutters:
-    ```powershell
-    Set-MpPreference -ScanAvgCPULoadFactor 30 -EnableLowCpuPriority $true
-    ```
+1. Close older instances and run the installer in a writable folder. Keep a backup of existing saves before changing versions.
+2. Select your unpacked game folder or `game_scarlett_master.exe`. No game files, personal paths, saves or learned caches are included.
+3. Check **Resolution** and choose **Finish setup**, then **Play**. Kestrel selects the primary display resolution when it matches a listed size. Use **Next** for advanced setup.
+4. Let the initial shader and pipeline preparation finish. Cache creation can take several minutes. Some game states can still require more work later.
 
----
+New installations start with Recommended AMD, including borderless display, FSR Quality, built-in 2× frame generation, full textures, neural rendering off and Compile all. Existing installations retain saved preferences. The **No FG / No upscaling** preset keeps Recommended settings and the selected resolution, disables frame generation and requests 1:1 native AA. The AA pass can still identify itself as FSR Native. Native rendering needs more GPU memory than Quality mode.
 
-## Recommended Specs
+## Hardware and troubleshooting
 
-- **CPU:** 8+ cores / 16+ threads with AVX2 (`x86-64-v3`)
-- **RAM:** 16+ GB (32 GB recommended for heavy in-world scenes)
-- **GPU:** DirectX 12 SM 6.6 + hardware Ray Tracing (DXR)
-- **VRAM:** 12+ GB at 1080p (16 GB+ recommended at 3440×1440 / 4K)
-- **Storage:** NVMe SSD
-- **OS:** Windows 10 / 11 (64-bit; Windows 11 24H2 / WDDM 3.2 recommended on AMD for D3D12 GPU Upload Heaps)
-- **Upscaling & Frame Generation:** Bundled AMD FSR, NVIDIA DLSS, optional external `bin\dlss5nr`, and built-in HUDless MVFG (2x–4x)
+Target a 64-bit Windows 10 or 11 PC with a current Radeon driver, DirectX 12, Shader Model 6.6 and hardware ray tracing. RDNA 2 or newer is recommended. AMD branding alone does not guarantee compatibility. An AVX2-capable processor, 32 GB RAM, 12 GB or more VRAM and SSD storage are recommended. Higher resolutions can need substantially more VRAM. Leave room for the Windows pagefile and shader cache.
 
----
+- The installer includes the runtime, Direct3D components, AMD FidelityFX libraries and launcher integration files. YouTube streaming needs internet access and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If playback fails, the game launcher remains usable. **+ Music** accepts local tracks.
+- Check **logs/play.log** after a failure. Include your GPU, driver, resolution and chosen preset when reporting issues. Remove personal paths before posting logs. For shader problems, compare with Native FP16 and Fast permutation disabled.
+- Use **Check for updates** to check GitHub. Click the offered version to download the installer. Close any running game first.
+- Imported builds run separately. Use trusted sources and back up any saves in an imported folder before removing it.
+
+## Changes in 1.3.10.7
+
+- Redesigned launcher with a K intro, eight backgrounds, ultrawide startup art, rounded controls, simplified setup and a separate build library.
+- Docked YouTube queue with 14 tracks, starting with Tom Petty’s *Love Is a Long Road* at 40% by default. Playback depends on availability and autoplay permissions. Pause and hide closes the player. Streaming stops during gameplay.
+- Revised F1 settings and F2/F3 performance displays. Added performance setting conflict handling and a native-resolution preset.
+- Native FP16 capability detection and shader optimization work adapted from **SASKOMANDO / SAS Launcher**. **ciips** is credited for **Atlas**. See [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE) for upstream details.
+- Verified launcher playback, preset values and render-size calculations. Full gameplay stability and performance across Radeon models remain unverified. No FPS gain is guaranteed.
+
+## Source
+
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 1.3.10.7`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [test notes](docs/1.3.10-test.md) for profiling guidance.
+
 
 ## Transferring Your Savefile
 

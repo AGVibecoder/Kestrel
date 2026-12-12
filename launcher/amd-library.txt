@@ -1,0 +1,18 @@
+larp|https://fluxer.com/channels/1574511353316511744/1578858650338861061|Community link
+SomeRandomGame|https://github.com/NoneNameDev/SomeRandomGame|0.0.6
+DelusionFix|https://github.com/DelusionalWizard/Delusion|v1.7.2
+Larp (NO RTX) - DISCONTINUED!|https://github.com/gleb4456/LARP-no-rtx-fix/|v1.3.8
+Jaxe|https://git.gtahub.st/MrEikka/jaxe/releases|v2026.12.12.2
+SAS larp|https://github.com/SASKOMANDO/SAS-CNF-LARP-LAUNCHER|v1.6
+LARPSLOP|https://github.com/wizard369op/wizardslop/|larpslop-0.5.1
+larp-amd|https://github.com/iceboerg00/larp-amd|amd-4.6.1
+Thanos-larp|https://github.com/LovelyCrybaby/thanos-larp/|Thanos-Larp-V5.6.1
+Larp fork|https://github.com/SousaTrashBin/larp/|v1.2.4-amd-full-4
+Kestrel|https://github.com/AGVibecoder/Kestrel|v1.3.8_experimental
+larp-amd-refined|https://github.com/notpyrodonkey/larp-refined|larp-refined-v1.3
+Darp|https://git.gtahub.st/Dankster/Darp|v1.2.4-darp.4
+larpcity|https://github.com/larpcity/larp/|v1.3.1
+larp-frontier|https://git.gtahub.st/cuddlyblanket/larp-frontier/|v2026.12.11.RC10.1
+larpcity fork|https://github.com/Yahiake/larp/|perf-stack/ed8e1956
+GhostX|https://git.gtahub.st/GhostX/GhostX|v1.5.0
+Legend|https://github.com/fixafail/Legend|v0.2.0

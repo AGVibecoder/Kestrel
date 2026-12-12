@@ -1665,6 +1665,73 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
     true
 }
 
+/// The player's position for the pipeline chunk loader ([`player_position`]):
+/// the viewport records, the in-play globals and the image's base.
+static PLAYER: std::sync::OnceLock<(larp_game::hooks::Viewports, larp_game::hooks::PlayerPosition, usize)> =
+    std::sync::OnceLock::new();
+
+/// Where the player is and whether in a vehicle, for the pipeline chunk
+/// loader (Atlas Package v2.2, GPL-3.0-or-later): the camera of the frame
+/// being drawn (the viewport record the drawing threads use), while there
+/// is a local player and no front end. The camera stands a few metres from
+/// the player, well inside a 25 m cell's reach. In a vehicle: guessed from
+/// the camera's speed (`larp_game::hooks::VehicleGuess`). Called four times
+/// a second on the chunk loader's thread; every read is of the title's
+/// globals in its mapped image.
+fn player_at() -> Option<([f32; 3], bool)> {
+    static GUESS: std::sync::Mutex<Option<(std::time::Instant, larp_game::hooks::VehicleGuess)>> =
+        std::sync::Mutex::new(None);
+    let (v, p, base) = PLAYER.get()?;
+    // SAFETY: the title's globals in its mapped image (the index bounded so
+    // that the record read is inside the table); torn values are refused
+    // below.
+    let matrix = unsafe {
+        if ((base + p.frontend_active) as *const u8).read_volatile() != 0
+            || ((base + p.local_player) as *const u64).read_unaligned() == 0
+        {
+            return None;
+        }
+        let index = ((base + v.index[1]) as *const i32).read_volatile();
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile()
+    };
+    // A camera: its axes of length one and at right angles.
+    let axis = |i: usize| [matrix[i][0], matrix[i][1], matrix[i][2]];
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    let unit = |a: [f32; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+    let square = |a: [f32; 3], b: [f32; 3]| dot(a, b).abs() < 0.02;
+    if !at.iter().all(|f| f.is_finite())
+        || !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right))
+    {
+        return None;
+    }
+    let mut guess = GUESS.lock().unwrap_or_else(|e| e.into_inner());
+    let (t0, guess) = guess.get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+    let car = guess.update(t0.elapsed().as_secs_f64(), at);
+    Some((at, car))
+}
+
+/// Starts the pipeline chunk loader and the parts that work by place (each
+/// behind its own switch, `LARP_CHUNKS` ...; Atlas Package v2.2) with the
+/// player's position ([`player_at`]), if this build's viewport records and
+/// in-play globals are known. Call before the title runs.
+pub fn player_position(blake3_hex: &str, base: usize) {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let (Some(viewports), Some(player)) = (hooks.and_then(|h| h.viewports), hooks.and_then(|h| h.player_position))
+    else {
+        if std::env::var("LARP_CHUNKS").is_ok_and(|v| v.trim() == "1") {
+            tracing::warn!("pipeline chunks: no player position for this build, not made ahead by place");
+        }
+        return;
+    };
+    let _ = PLAYER.set((viewports, player, base));
+    larp_hle::modules::d3d12x::chunks_install(player_at);
+}
+
 /// The FidelityFX object's render size as it was.
 static FSR_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 

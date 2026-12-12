@@ -37,15 +37,21 @@ fn toggles() -> u32 {
 }
 
 /// Shows the panel if it is hidden, hides it if it shows.
-pub fn toggle() {
+pub fn toggle() { toggle_mode(false); }
+
+/// Even values hide the HUD. The two odd values select F3 and F2 respectively.
+pub fn toggle_mode(compact: bool) {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
-    let _sampler = sampler::lock();
-    if TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % 2 == 0 {
-        super::hide_corner();
-    }
+    let mut sampler = sampler::lock();
+    let requested = if compact { 3 } else { 1 };
+    let next = if TOGGLES.load(Ordering::Acquire) == requested { 0 } else { requested };
+    TOGGLES.store(next, Ordering::Release);
+    *sampler = None;
+    super::hide_corner();
 }
+
+static DRAWS: AtomicU32 = AtomicU32::new(0);
+static PREP: AtomicU32 = AtomicU32::new(0);
 
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
@@ -63,7 +69,9 @@ static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// The frame line's figures of the second just counted (`host`'s meter).
-pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
+pub(crate) fn second(busy_percent: f64, copied_mb: f64, draws: f64, cpu: f64) {
+    DRAWS.store(draws.round() as u32, Ordering::Relaxed);
+    PREP.store((cpu as f32).to_bits(), Ordering::Relaxed);
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
@@ -226,7 +234,7 @@ mod sampler {
     }
 
     /// The rate frame generation presents at, in the head.
-    const GENERATED: [u8; 3] = [132, 204, 148];
+    const GENERATED: [u8; 3] = [81, 255, 227];
 
     /// The free space of the layer's heaps, what is under [`ROW_LEAST`]
     /// together, and the card's memory no pool names.
@@ -301,6 +309,18 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
+            if self.toggles == 3 {
+                let base = if sum > 0.0 { format!("{:.0}", n as f32 * 1000.0 / sum) } else { "-".into() };
+                let output = shown.map_or_else(|| "-".into(), |v| format!("{v:.0}"));
+                let (name, quality) = crate::dlss::active_upscaler_label();
+                let fg = if each > 0 { format!("{}x", each + 1) } else { "Off".into() };
+                let version = super::super::build_version();
+                return Panel { columns: 30, rows: vec![
+                    Row { band: Band::Title, spans: vec![span(3, format!("KESTREL {version}"), Tone::Heading)] },
+                    Row { band: Band::Plain, spans: vec![span(0, format!("{base} FPS"), Tone::Heading), span(10, format!("{output} GENERATED FPS"), Tone::Rgb(GENERATED))] },
+                    Row { band: Band::Plain, spans: vec![span(0, format!("FG {fg}  /  {name} {quality}"), Tone::Text)] },
+                ]};
+            }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
@@ -325,7 +345,7 @@ mod sampler {
                 Row {
                     band: Band::Title,
                     spans: vec![
-                        span(0, "KESTREL", Tone::Heading),
+                        span(3, "KESTREL  /  PERFORMANCE", Tone::Heading),
                         right(version, Tone::Value),
                     ],
                 },
@@ -377,13 +397,15 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
+            rows.push(line("Draws / frame", super::DRAWS.load(Ordering::Relaxed).to_string(), Tone::Value));
+            rows.push(line("CPU preparation", format!("{:.1} ms", f32::from_bits(super::PREP.load(Ordering::Relaxed))), Tone::Value));
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Private RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
@@ -402,7 +424,7 @@ mod sampler {
             // queue's count holds both).
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
+            if waiting == 0 { rows.push(line("Compiling", "0", Tone::Dim)); } else {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
                     larp_core::i18n::text("perf.compiling"),
@@ -413,4 +435,32 @@ mod sampler {
             Panel { columns: COLUMNS, rows }
         }
     }
+    #[test]
+    fn kestrel_modes() {
+        let now=Instant::now();
+        let mut sample=Sampler {
+            toggles:3, last:now, times:VecDeque::from(vec![16.67;60]),
+            minute:VecDeque::from(vec![16.67;60]),minute_ms:1000.2,
+            refreshed:Some(now),presents:VecDeque::new(),
+        };
+        for mode in [3,1] {
+            sample.toggles=mode;
+            let panel=sample.panel();
+            assert_eq!(panel.rows.len()==3,mode==3);
+            assert!(panel.rows[0].spans[0].text.starts_with("KESTREL"));
+            let pic=super::super::raster(&panel,super::super::Look::corner(1.0));
+            let rgba=pic.rgba.as_ref().unwrap();
+            assert_eq!(rgba[0][3],0);
+            assert_eq!(rgba[pic.width as usize/2][3],255);
+            if let Some(dir)=std::env::var_os("KESTREL_TEST_PANELS") {
+                let mut raw = format!("{} {}\n",pic.width,pic.height).into_bytes();
+                raw.extend_from_slice(rgba.as_flattened());
+                std::fs::write(std::path::PathBuf::from(&dir).join(if mode==3 {"F2.raw"}else{"F3.raw"}),raw).unwrap();
+                let mut out=format!("P6\n{} {}\n255\n",pic.width,pic.height).into_bytes();
+                for rgb in pic.pixels { out.extend_from_slice(&rgb); }
+                std::fs::write(std::path::PathBuf::from(dir).join(if mode==3 {"F2.ppm"}else{"F3.ppm"}),out).unwrap();
+            }
+        }
+    }
+
 }

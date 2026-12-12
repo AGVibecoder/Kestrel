@@ -219,9 +219,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .ok()
             .filter(|r| (1..=1000).contains(r))
             .map(f64::from),
-        // One of the option's own values, by its text, or its number; off
-        // also leaves the title's upscaler unhooked
-        // (`larp_gpu::dlss::wanted`).
+        // One of the option's own values, by its text, or its number.
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),

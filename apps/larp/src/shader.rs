@@ -55,6 +55,62 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     out
 }
 
+/// The console archive and executable include programs that the game may
+/// never register on a particular route. Prime their normal and masked code.
+pub(crate) fn preload_game(exe: &std::path::Path) {
+    let Some(root) = exe.parent() else { return };
+    let mut files = vec![root.join("shaders.rpf"), exe.to_owned()];
+    for name in ["XboxBvhBuilder.dll", "amd_fidelityfx_upscaler_xbox.dll", "AMDNRFinalImageFlow.dll"] {
+        let path = root.join(name);
+        if path.is_file() { files.push(path); }
+    }
+    for path in files {
+        let Ok(data) = std::fs::read(&path) else {
+            tracing::warn!(file = %path.display(), "shader preload: could not read game file");
+            continue;
+        };
+        let records = sources(&data);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
+        let mut totals = [0usize; 3];
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for group in records.chunks(records.len().div_ceil(workers).max(1)) {
+                jobs.push(scope.spawn(move || {
+                    let mut counts = [0usize; 3];
+                    for record in group {
+                        let Some(bytes) = record.bytes() else { counts[2] += 1; continue };
+                        let Some(stage) = title_stage(&bytes) else { counts[1] += 1; continue };
+                        if larp_hle::modules::d3d12x::preload_title_shader(stage, &bytes) {
+                            counts[0] += 1;
+                        } else {
+                            counts[2] += 1;
+                        }
+                    }
+                    counts
+                }));
+            }
+            for job in jobs {
+                match job.join() {
+                    Ok(counts) => {
+                        for (total, count) in totals.iter_mut().zip(counts) { *total += count; }
+                    }
+                    Err(_) => tracing::error!("shader preload: worker stopped early"),
+                }
+            }
+        });
+        tracing::info!(file = %path.display(), found = records.len(), ready = totals[0],
+            unsupported = totals[1], failed = totals[2], "shader preload: game archive scanned");
+    }
+}
+
+fn title_stage(bytes: &[u8]) -> Option<&'static str> {
+    let container = Container::parse(bytes).ok()?;
+    let programs = native_programs(container.part(FourCC::DXIL)?.data).ok()?;
+    let mut stages = programs.iter().filter_map(|p| larp_hle::modules::d3d12x::shader_replace::stage_name(p.stage));
+    let stage = stages.next()?;
+    stages.all(|other| other == stage).then_some(stage)
+}
+
 #[derive(Default)]
 struct Totals {
     containers: usize,

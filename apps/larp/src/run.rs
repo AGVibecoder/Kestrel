@@ -125,6 +125,8 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    let game_exe = exe.to_path_buf();
+    larp_hle::modules::d3d12x::register_archive_preload(move || crate::shader::preload_game(&game_exe));
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default), chosen once at start:
@@ -227,6 +229,8 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // The pipeline chunk loader's player position (`LARP_CHUNKS`; Atlas Package v2.2).
+    crate::hooks::player_position(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -311,9 +315,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
-    if !dlss::wanted() {
-        return Ok(());
-    }
+    let native = std::env::var("LARP_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off") || v.trim()=="0");
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
         dlss::not_used(why);
@@ -321,6 +323,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
         not_used("no hooks for this build (the upscaler's pick)");
+        anyhow::ensure!(!native, "Native rendering unavailable: missing render-size hook or runtime");
         return Ok(());
     };
     let imports = [
@@ -331,10 +334,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
+        anyhow::ensure!(!native, "Native rendering unavailable: missing render-size hook or runtime");
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
+    let mut native_ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
     for (upscaler, name, prepared) in [
         (dlss::DLSS, "DLSS", dlss::prepare()),
@@ -345,6 +350,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
                 ready = true;
+                native_ready |= upscaler == dlss::FSR || upscaler == dlss::DLSS;
             }
             Err(why) => {
                 println!("dlss           {name} not there: {why}");
@@ -352,8 +358,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    anyhow::ensure!(!native || native_ready, "Native AA runtime unavailable");
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        anyhow::ensure!(!native, "Native rendering unavailable: missing render-size hook or runtime");
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -371,6 +379,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+     } else {
+        anyhow::ensure!(!native, "Native rendering unavailable: render-size hook failed");
     }
     Ok(())
 }

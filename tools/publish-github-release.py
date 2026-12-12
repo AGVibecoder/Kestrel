@@ -22,7 +22,7 @@ import sys
 from version_info import numeric_version, stamp
 
 REPO_ROOT = r"D:\vilauncher\repos\kestrel-devbuild"
-RUNTIME_SRC = r"D:\vilauncher\Kestrel Devbuild"
+RUNTIME_SRC = r"D:\vilauncher\Kestrel v1.3.8"
 LAUNCHER_BUILD_PS1 = os.path.join(REPO_ROOT, "launcher", "build.ps1")
 LAUNCHER_OUT_EXE = os.path.join(REPO_ROOT, "launcher", "out", "Kestrel Launcher.exe")
 PORTABLE_ENGINE_EXE = os.path.join(REPO_ROOT, "target-portable", "release", "larp.exe")
@@ -127,6 +127,10 @@ def stage_files(version: str, stage: str):
     bin_src, bin_dst = os.path.join(RUNTIME_SRC, "bin"), os.path.join(stage, "bin")
     os.makedirs(bin_dst)
     shutil.copy2(LAUNCHER_OUT_EXE, os.path.join(stage, "Kestrel Launcher.exe"))
+    launcher_out = os.path.dirname(LAUNCHER_OUT_EXE)
+    for name in ("WebView2Loader.dll", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.Wpf.dll", "WebView2-LICENSE.txt", "WebView2-NOTICE.txt"):
+        shutil.copy2(os.path.join(launcher_out, name), stage)
+    shutil.copytree(os.path.join(launcher_out, "Player"), os.path.join(stage, "Player"))
     for name in TOP_LEVEL_RUNTIME_FILES:
         shutil.copy2(os.path.join(RUNTIME_SRC, name), stage)
     for name in BIN_FILES:

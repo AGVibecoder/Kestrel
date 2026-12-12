@@ -32,19 +32,82 @@
 //! loaded on first dispatch. Newly compiled compute pipelines stay resident.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// A pipeline's host pipeline once made (`None` inside: it cannot be made),
+/// set once and read without a lock by every draw ([`ready`]). The pipeline
+/// chunk loader (`super::chunks`, `LARP_CHUNKS=1`; Atlas Package v2.2,
+/// GPL-3.0-or-later) can take a made one back ([`release_idle`],
+/// [`drop_ahead`]): it goes to [`GRAVE`], where it outlives every list
+/// recorded with it, and the pipeline stands as not made, to be made again
+/// at its next ask. Without the chunks nothing is ever taken: as a
+/// `OnceLock`.
+struct Made(std::sync::atomic::AtomicPtr<Option<HostPipeline>>);
+
+impl Made {
+    const fn new() -> Made {
+        Made(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    fn get(&self) -> Option<&Option<HostPipeline>> {
+        let at = self.0.load(Ordering::Acquire);
+        // SAFETY: a box of ours ([`Made::set`]); one taken ([`Made::take`])
+        // is kept in [`GRAVE`] long past any use of a reference given out.
+        (!at.is_null()).then(|| unsafe { &*at })
+    }
+
+    /// Sets it, unless it is set already (then `made` is let go).
+    fn set(&self, made: Option<HostPipeline>) {
+        let at = Box::into_raw(Box::new(made));
+        if self
+            .0
+            .compare_exchange(std::ptr::null_mut(), at, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            // SAFETY: ours, just made and not handed out.
+            drop(unsafe { Box::from_raw(at) });
+        }
+    }
+
+    /// Takes it back (the chunks' release): it stands as not made.
+    fn take(&self) -> Option<Box<Option<HostPipeline>>> {
+        let at = self.0.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: a box of ours, no longer reachable through `self`.
+        (!at.is_null()).then(|| unsafe { Box::from_raw(at) })
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Made,
+    /// Handed to the workers by the chunk loader ([`ahead`]): kept when made,
+    /// though nothing asked for it yet.
+    resident: AtomicBool,
+    /// Times counted in [`WAITING`] and not counted out yet (queued for the
+    /// hold and the progress; one the chunks made ahead is not, [`ahead`]).
+    counted: AtomicU32,
+    /// With the chunks or their lists on ([`tracking`]): the last frame a
+    /// draw or dispatch asked for it (`u64::MAX` never), in how many frames,
+    /// how often it was released ([`release_idle`]), and whether it was
+    /// released since its last ask.
+    last_used: AtomicU64,
+    frames_used: AtomicU64,
+    released: AtomicU64,
+    back: AtomicBool,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -60,12 +123,6 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
-    /// A quad mask variant no draw of an earlier run asked for, queued by
-    /// compile-all ([`listed`]) so its blob is on disk before play needs
-    /// it: made for that blob and released, like any pipeline nothing
-    /// asked for, also under [`keep_all`] (88,000 more kept would double
-    /// the host memory the kept set takes).
-    spare: bool,
 }
 
 /// `LARP_PIPELINE_BUILD_ALL=1`: every listed pipeline is created at the
@@ -115,14 +172,19 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made: Made::new(),
+            resident: AtomicBool::new(false),
+            counted: AtomicU32::new(0),
+            last_used: AtomicU64::new(u64::MAX),
+            frames_used: AtomicU64::new(0),
+            released: AtomicU64::new(0),
+            back: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
-            spare: false,
         }
     }
 
@@ -134,14 +196,19 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made: Made::new(),
+            resident: AtomicBool::new(false),
+            counted: AtomicU32::new(0),
+            last_used: AtomicU64::new(u64::MAX),
+            frames_used: AtomicU64::new(0),
+            released: AtomicU64::new(0),
+            back: AtomicBool::new(false),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
-            spare: false,
         }
     }
 
@@ -202,17 +269,19 @@ impl Pending {
         // Building them all once fills that cache (the launcher's "Build
         // shader cache" runs this with `LARP_PRELOAD=1`, which then leaves).
         // `LARP_PIPELINE_KEEP_ALL=1` keeps every listed one in memory
-        // ([`keep_all`]). A spare quad mask variant ([`Pending::spare`]) is
-        // made for its blob alone and released, as without either.
+        // including quad variants that have never been requested by a draw.
+        // One the chunk loader handed over ([`ahead`]) is made to be kept.
         let warming = !build_all()
-            && (self.spare || !keep_all())
+            && !keep_all()
             && self.asked.load(Ordering::Relaxed) == u64::MAX
+            && !self.resident.load(Ordering::Relaxed)
             && (!self.computes() || (*DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all()));
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked =
+                    self.asked.load(Ordering::Relaxed) != u64::MAX || self.resident.load(Ordering::Relaxed);
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -228,9 +297,9 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || (keep_all() && !self.spare) || {
+        let keep = made.is_none() || compute || keep_all() || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX || self.resident.load(Ordering::Relaxed);
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -394,6 +463,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
+        // The chunk loader's first ask in this run (Atlas Package v2.2).
+        if tracking() {
+            super::chunks::note(&p.key, p.made.get().is_some());
+        }
+    }
+    if tracking() {
+        used(p, frame);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -565,7 +641,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 ms = took.as_millis() as u64,
                 key = %p.key,
                 quad_mask_variant = p.base.is_some(),
-                compute = p.graphics.is_none(),
+                compute = p.computes(),
                 shaders = ?p.shaders,
                 "pipeline: made in play on a title thread (a hitch); the next start makes it with the others"
             );
@@ -765,7 +841,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if !matches!(state, QUEUED | FAR | NEAR | REQUESTED) {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -778,10 +854,28 @@ fn claim(p: &Pending) -> bool {
 /// made" line after it never came).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    p.make();
+    timed_make(p, true);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p);
+}
+
+/// Makes `p` for a draw or dispatch that asked for it (`here`: on the
+/// asking title thread): with the chunks or their lists on, a making of
+/// 100 ms or more goes to `chunk-slow.tsv` (`super::chunks::slow`).
+fn timed_make(p: &Pending, here: bool) {
+    if !tracking() {
+        p.make();
+        return;
+    }
+    let began = Instant::now();
+    p.make();
+    let took = began.elapsed();
+    let how = super::blobs::last_how();
+    if took >= Duration::from_millis(100) {
+        let names: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        super::chunks::slow(took.as_secs_f64() * 1e3, how, here, &p.key, &names.join(" + "));
+    }
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -941,8 +1035,11 @@ static USED_ONLY: std::sync::LazyLock<Option<std::collections::HashSet<String>>>
 /// Whether `p` is a graphics pipeline play never asked for, left out under
 /// [`USED_ONLY`].
 fn unused_left_out(p: &Pending) -> bool {
-    USED_ONLY.as_ref().is_some_and(|used| {
-        p.graphics.is_some() && !used.contains(p.base.as_ref().map_or(&p.key, |base| &base.key))
+    !keep_all() && USED_ONLY.as_ref().is_some_and(|used| {
+        let key = p.base.as_ref().map_or(&p.key, |base| &base.key);
+        // With the chunk loader on, its general set and the Atlas's keys are
+        // built too (`super::chunks::preload_wants`; Atlas Package v2.2).
+        p.graphics.is_some() && !used.contains(key) && !super::chunks::preload_wants(key)
     })
 }
 
@@ -954,7 +1051,18 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     queue(&p);
+    // On a fresh cache the game supplies the second batch only during world
+    // loading. Include its variants in the same render-phase wait as the bases.
+    if p.graphics.is_some() && preload_variants(keep_all(), build_all(), USED_ONLY.is_some())
+        && !PHASES_READY.load(Ordering::Acquire)
+    {
+        queue(&shared(Pending::quad_of(&p)));
+    }
     p
+}
+
+fn preload_variants(keep: bool, build: bool, used_only: bool) -> bool {
+    keep || (build && !used_only)
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -964,10 +1072,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
-/// keys a previous draw requested. Many pipelines share render targets
-/// with fading draws but never use the mask. A first request for a new
-/// variant is handled by [`ready`], including its usual cache lookup.
+/// Compile all includes every graphics variant. Selective modes use the
+/// previously requested variants to keep the startup workload smaller.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -983,7 +1089,7 @@ fn listed() {
         // asked for before: the first draw with a new one compiled it on a
         // title thread (one run: two stalls of 0.8 s, both such variants).
         // Queued after every pipeline itself, so those are made first.
-        let every_variant = (keep_all() || build_all()) && USED_ONLY.is_none();
+        let every_variant = preload_variants(keep_all(), build_all(), USED_ONLY.is_some());
         let mut spare_of: Vec<Arc<Pending>> = Vec::new();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
         for listed in &list {
@@ -1010,9 +1116,10 @@ fn listed() {
         }
         let spares = spare_of.len() as u64;
         for base in spare_of {
-            let mut v = Pending::quad_of(&base);
-            v.spare = true;
-            queue(&shared(v));
+            queue(&shared(Pending::quad_of(&base)));
+        }
+        if every_variant && let Some(load) = super::ARCHIVE_PRELOAD.get() {
+            load();
         }
         tracing::info!(
             listed = list.len(),
@@ -1023,11 +1130,11 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to queue the listed ones");
-        LISTED_QUEUED.store(true, Ordering::Relaxed);
+        LISTED_QUEUED.store(true, Ordering::Release);
     }
     progress();
 }
@@ -1056,6 +1163,7 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
+static PHASES_READY: AtomicBool = AtomicBool::new(false);
 
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
@@ -1074,11 +1182,17 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while (keep_all() && holding_input() && !LISTED_QUEUED.load(Ordering::Acquire))
+        || WAITING.load(Ordering::Acquire) > 0
+    {
         std::thread::sleep(Duration::from_millis(50));
     }
+    PHASES_READY.store(true, Ordering::Release);
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
+        kept_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        released = RELEASED.load(Ordering::Relaxed),
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
@@ -1088,8 +1202,12 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
-fn finished() {
+/// One left the queue made: counted out of [`WAITING`] if it was counted
+/// in (one the chunk loader made ahead was not, [`ahead`]).
+fn finished(p: &Pending) {
+    if p.counted.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
+        return;
+    }
     FINISHED.fetch_add(1, Ordering::Relaxed);
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
@@ -1122,7 +1240,9 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY
+                    && WAITING.load(Ordering::Acquire) == 0
+                {
                     HOLD.store(false, Ordering::Relaxed);
                     tracing::info!(
                         made,
@@ -1260,12 +1380,25 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Handed over by the chunk loader ([`ahead`], `LARP_CHUNKS=1`; Atlas
+/// Package v2.2): its far ring (one worker, while nothing is asked for) and
+/// its near ring (two workers at most), both ahead of the listed ones.
+const FAR: u8 = 2;
+const NEAR: u8 = 3;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 4;
+const MAKING: u8 = 5;
+
+/// Workers at most on the chunk loader's near ring and far ring at once.
+const NEAR_WORKERS: u64 = 2;
+const FAR_WORKERS: u64 = 1;
+/// Workers making the near ring's and the far ring's now.
+static AHEAD_BUSY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
+    near: VecDeque<Arc<Pending>>,
+    far: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
 }
 
@@ -1273,6 +1406,8 @@ impl Queue {
     const fn new() -> Self {
         Self {
             queued: VecDeque::new(),
+            near: VecDeque::new(),
+            far: VecDeque::new(),
             requested: VecDeque::new(),
         }
     }
@@ -1285,24 +1420,45 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
-            self.requested.push_back(p.clone());
-        } else {
-            self.queued.push_back(p.clone());
+        match priority {
+            REQUESTED => self.requested.push_back(p.clone()),
+            NEAR => self.near.push_back(p.clone()),
+            FAR => self.far.push_back(p.clone()),
+            _ => self.queued.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+    /// The next to make and the state it was taken at.
+    fn pop(&mut self) -> Option<(Arc<Pending>, u8)> {
+        // An entry can have been claimed by a title thread ([`claim`]), asked
+        // for since, or dropped by the chunks ([`drop_ahead`]): passed over.
+        fn front(q: &mut VecDeque<Arc<Pending>>, state: u8) -> bool {
+            while let Some(p) = q.front() {
+                if p.queue_state.load(Ordering::Relaxed) == state {
+                    return true;
+                }
+                q.pop_front();
+            }
+            false
+        }
+        let busy = |i: usize| AHEAD_BUSY[i].load(Ordering::Relaxed);
+        let (p, state) = if front(&mut self.requested, REQUESTED) {
+            (self.requested.pop_front()?, REQUESTED)
+        } else if busy(0) < NEAR_WORKERS && front(&mut self.near, NEAR) {
+            (self.near.pop_front()?, NEAR)
+        } else if busy(1) < FAR_WORKERS && !front(&mut self.near, NEAR) && front(&mut self.far, FAR) {
+            (self.far.pop_front()?, FAR)
+        } else if front(&mut self.queued, QUEUED) {
+            (self.queued.pop_front()?, QUEUED)
+        } else {
+            return None;
+        };
+        if state == NEAR || state == FAR {
+            AHEAD_BUSY[usize::from(state == FAR)].fetch_add(1, Ordering::Relaxed);
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, state))
     }
 }
 
@@ -1326,13 +1482,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
+            p.counted.fetch_add(1, Ordering::Relaxed);
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop() {
@@ -1408,15 +1565,30 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, state) = next();
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
+                        if state == REQUESTED {
+                            timed_make(&p, false);
+                        } else {
+                            p.make();
+                        }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        if state == NEAR || state == FAR {
+                            // A ring's worker is free: one waiting may take the next.
+                            {
+                                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                AHEAD_BUSY[usize::from(state == FAR)].fetch_sub(1, Ordering::Relaxed);
+                            }
+                            AVAILABLE.notify_one();
+                            if matches!(p.made.get(), Some(Some(_))) {
+                                super::chunks::made_ahead();
+                            }
+                        }
+                        finished(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -1613,6 +1785,320 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// The pipeline chunk loader's side (`super::chunks`, `LARP_CHUNKS=1`).
+// Atlas Package v2.2 (GPL-3.0-or-later), Atlas chunk loader and budget fix,
+// laid on this module's own queue: pipelines made ahead by where the player
+// stands are kept when made ([`Pending::resident`]), not counted in
+// [`WAITING`] (no hold, no progress), and given back when far away.
+// ---------------------------------------------------------------------------
+
+/// Whether draws and dispatches are followed for the chunk loader (its
+/// first asks, the frames each pipeline is used in): with `LARP_CHUNKS=1`
+/// or `LARP_CHUNKS_ACTIVE=1`. Off, nothing here runs.
+fn tracking() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| super::chunks::on() || super::chunks::active_on());
+    *ON
+}
+
+/// A draw or dispatch with `p` in `frame` ([`tracking`]).
+fn used(p: &Pending, frame: u64) {
+    let last = p.last_used.load(Ordering::Relaxed);
+    if last != frame && p.last_used.compare_exchange(last, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        p.frames_used.fetch_add(1, Ordering::Relaxed);
+        if last != u64::MAX && frame.saturating_sub(last) >= super::chunks::AGAIN_FRAMES {
+            super::chunks::note_again(&p.key);
+        }
+    }
+    if p.back.load(Ordering::Relaxed) && p.back.swap(false, Ordering::Relaxed) {
+        super::chunks::note_back(&p.key, p.made.get().is_some());
+    }
+}
+
+/// The title pipeline with `key`, if one was listed or created.
+fn lookup(key: &str) -> Option<Arc<Pending>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(key).cloned()
+}
+
+/// Whether the title stands at its menu, held until the queue is made
+/// ([`holding_input`]).
+pub(super) fn holding() -> bool {
+    holding_input()
+}
+
+/// Whether the listed pipelines are all queued ([`listed`]).
+pub(super) fn listed_queued() -> bool {
+    LISTED_QUEUED.load(Ordering::Relaxed)
+}
+
+/// Whether the chunk loader runs in this run: not in a preload (it leaves
+/// at the menu) nor when every listed pipeline is kept anyway
+/// (`LARP_PIPELINE_KEEP_ALL`, `LARP_PIPELINE_BUILD_ALL`).
+pub(super) fn chunks_take_over() -> bool {
+    let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+    let why = if preload {
+        Some("a preload run (LARP_PRELOAD)")
+    } else if keep_all() {
+        Some("every listed pipeline is kept (LARP_PIPELINE_KEEP_ALL)")
+    } else if build_all() {
+        Some("every listed pipeline is built (LARP_PIPELINE_BUILD_ALL)")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        tracing::info!(why, "pipeline chunks: not made ahead in this run");
+    }
+    why.is_none()
+}
+
+/// What the chunk loader's [`ahead`] did with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ahead {
+    /// Handed to the workers (or with them already): kept when made.
+    Queued,
+    /// Made already (or it cannot be made).
+    Made,
+    /// No pipeline of this run has the key (never listed nor created).
+    Unknown,
+}
+
+/// Hands the pipeline with `key` to the workers in the chunk loader's near
+/// or far ring, to be kept when made. A listed one waiting among the
+/// queued (`QUEUED`, counted in [`WAITING`]) moves up and out of `WAITING`
+/// (budget fix: in one run 10k of the Atlas's keys sat behind tens of
+/// thousands of listed ones while the player drove past).
+pub(super) fn ahead(key: &str, near: bool) -> Ahead {
+    let Some(p) = lookup(key) else { return Ahead::Unknown };
+    if p.made.get().is_some() {
+        return Ahead::Made;
+    }
+    if p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() || !workers() {
+        return Ahead::Made;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    p.resident.store(true, Ordering::Relaxed);
+    if p.made.get().is_some() {
+        return Ahead::Made;
+    }
+    let priority = if near { NEAR } else { FAR };
+    let prev = p.queue_state.load(Ordering::Relaxed);
+    // Asked for, being made, or ahead at this priority already: kept when made.
+    if prev >= priority {
+        return Ahead::Queued;
+    }
+    queue.push(&p, priority);
+    if prev == QUEUED
+        && p.counted.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        && WAITING.fetch_sub(1, Ordering::Relaxed) == 1
+    {
+        say_drained();
+    }
+    AVAILABLE.notify_one();
+    Ahead::Queued
+}
+
+/// A host pipeline taken back by the chunk loader, let go when no list
+/// recorded with it can still be in flight ([`GRAVE_FRAMES`]).
+struct Graved(#[allow(dead_code)] Box<Option<HostPipeline>>);
+// SAFETY: D3D12 objects are free-threaded (as for `Pending`).
+unsafe impl Send for Graved {}
+
+/// Frames a pipeline taken back is kept before it is let go: far past any
+/// list recorded with it (the title keeps a few frames in flight).
+const GRAVE_FRAMES: u64 = 120;
+static GRAVE: Mutex<VecDeque<(u64, Graved)>> = Mutex::new(VecDeque::new());
+
+/// Lets go of the pipelines in [`GRAVE`] old enough; how many remain.
+pub(super) fn graved() -> usize {
+    let now = crate::frame::current();
+    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+    while grave.front().is_some_and(|(at, _)| now.saturating_sub(*at) >= GRAVE_FRAMES) {
+        grave.pop_front();
+    }
+    grave.len()
+}
+
+fn bury(taken: Box<Option<HostPipeline>>) {
+    graved();
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Graved(taken)));
+}
+
+/// Drops a pipeline handed over by [`ahead`] that no draw has asked for
+/// (the chunks, once it is out of range): off the queue if not made yet,
+/// released if made. Whether it no longer counts as held ahead.
+pub(super) fn drop_ahead(key: &str) -> bool {
+    let Some(p) = lookup(key) else { return true };
+    if p.computes() {
+        return false;
+    }
+    let taken = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
+        match p.queue_state.load(Ordering::Relaxed) {
+            NEAR | FAR => {
+                // Still queued: [`Queue::pop`] passes it over.
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.resident.store(false, Ordering::Relaxed);
+                return true;
+            }
+            MAKING if matches!(p.made.get(), Some(Some(_))) => {
+                let taken = p.made.take();
+                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                p.resident.store(false, Ordering::Relaxed);
+                p.warmed.store(true, Ordering::Relaxed);
+                taken
+            }
+            // Being made: looked at again at the next pass.
+            MAKING if p.made.get().is_none() => return false,
+            // Cannot be made, or not held: nothing to give back.
+            _ => {
+                p.resident.store(false, Ordering::Relaxed);
+                return true;
+            }
+        }
+    };
+    let Some(taken) = taken else { return true };
+    KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
+    bury(taken);
+    true
+}
+
+/// Releases the graphics pipelines (not compute, not the quad mask
+/// variants' bases kept by compile-all) idle `idle` frames or more that
+/// `keep(key, frames_used, first_frame)` lets go: each stands as not made,
+/// to be made again (from its blob) at its next ask or by the chunks
+/// ahead of it. Their keys.
+pub(super) fn release_idle(keep: &mut dyn FnMut(&str, u64, u64) -> bool, idle: u64) -> Vec<String> {
+    if keep_all() {
+        return Vec::new();
+    }
+    let now = crate::frame::current();
+    let idle_now = |p: &Pending| {
+        let last = p.last_used.load(Ordering::Relaxed);
+        last != u64::MAX && now.saturating_sub(last) >= idle
+    };
+    let candidates: Vec<Arc<Pending>> = SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|shared| {
+            shared
+                .values()
+                .filter(|p| {
+                    !p.computes()
+                        && !p.lasting()
+                        && p.asked.load(Ordering::Relaxed) != u64::MAX
+                        && matches!(p.made.get(), Some(Some(_)))
+                        && idle_now(p)
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut released = Vec::new();
+    for p in candidates {
+        if keep(&p.key, p.frames_used.load(Ordering::Relaxed), p.asked.load(Ordering::Relaxed)) {
+            continue;
+        }
+        let taken = {
+            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            // Asked for again meanwhile: kept.
+            if !idle_now(&p) || p.queue_state.load(Ordering::Relaxed) != MAKING {
+                continue;
+            }
+            let taken = p.made.take();
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            p.resident.store(false, Ordering::Relaxed);
+            taken
+        };
+        let Some(taken) = taken else { continue };
+        p.released.fetch_add(1, Ordering::Relaxed);
+        p.back.store(true, Ordering::Relaxed);
+        KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
+        bury(taken);
+        released.push(p.key.clone());
+    }
+    released
+}
+
+/// A pipeline asked for in this run, for `chunk-usage.tsv`.
+pub(super) struct Usage {
+    pub key: String,
+    pub name: String,
+    pub compute: bool,
+    pub frames_used: u64,
+    pub first: u64,
+    /// The last frame it was used in (`u64::MAX` never).
+    pub last: u64,
+    pub held: bool,
+    pub released: u64,
+}
+
+/// Every pipeline asked for in this run.
+pub(super) fn usage() -> Vec<Usage> {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shared) = shared.as_ref() else { return Vec::new() };
+    shared
+        .values()
+        .filter(|p| p.asked.load(Ordering::Relaxed) != u64::MAX)
+        .map(|p| Usage {
+            key: p.key.clone(),
+            name: p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect::<Vec<_>>().join(" + "),
+            compute: p.computes(),
+            frames_used: p.frames_used.load(Ordering::Relaxed),
+            first: p.asked.load(Ordering::Relaxed),
+            last: p.last_used.load(Ordering::Relaxed),
+            held: matches!(p.made.get(), Some(Some(_))),
+            released: p.released.load(Ordering::Relaxed),
+        })
+        .collect()
+}
+
+/// One window of `chunk-timeline.tsv`.
+pub(super) struct Window {
+    /// Pipelines asked for so far.
+    pub asked: u64,
+    /// Host pipelines held now: graphics, compute.
+    pub held: [u64; 2],
+    /// Used in the window; in nearly every frame of it (90%); in half of them.
+    pub used: u64,
+    pub always: u64,
+    pub half: u64,
+}
+
+/// The window of `frames` frames since the last call (`prev`: each
+/// pipeline's frames used then, by address).
+pub(super) fn window(prev: &mut HashMap<usize, u64>, frames: u64) -> Window {
+    let mut w = Window { asked: 0, held: [0; 2], used: 0, always: 0, half: 0 };
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(shared) = shared.as_ref() else { return w };
+    for p in shared.values() {
+        if matches!(p.made.get(), Some(Some(_))) {
+            w.held[usize::from(p.computes())] += 1;
+        }
+        if p.asked.load(Ordering::Relaxed) == u64::MAX {
+            continue;
+        }
+        w.asked += 1;
+        let now = p.frames_used.load(Ordering::Relaxed);
+        let before = prev.insert(Arc::as_ptr(p) as usize, now).unwrap_or(0);
+        let n = now.saturating_sub(before);
+        if n > 0 {
+            w.used += 1;
+            if frames > 0 && n * 10 >= frames * 9 {
+                w.always += 1;
+            }
+            if frames > 0 && n * 2 >= frames {
+                w.half += 1;
+            }
+        }
+    }
+    w
+}
+
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
 /// list and the blobs are on disk; the next start finds them all and its
@@ -1631,6 +2117,14 @@ fn preload_done(made: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_preload_includes_unseen_graphics_variants() {
+        assert!(preload_variants(true, false, false));
+        assert!(preload_variants(false, true, false));
+        assert!(!preload_variants(false, true, true));
+        assert!(!preload_variants(false, false, false));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

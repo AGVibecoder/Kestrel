@@ -2,12 +2,12 @@
 ;   /DStage=<folder with the files to install> /DTag=v1.1 /DNumVersion=1.1.0.0 /DOutDir=... /DOutName=...
 ; Files are installed as they are; settings, saves and caches are never part of it.
 
-#define Product "Kestrel"
+#define Product "Kestrel 1.3.10"
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"
 
 [Setup]
-AppId={{6E0B7C52-3B0C-4D0E-9B53-7B1C7C0D5A41}
+AppId={{966F07B2-3622-4467-AD18-21D87C36FA0A}
 AppName={#Product}
 AppVersion={#Tag}
 AppVerName={#Product} {#Tag}
@@ -31,7 +31,7 @@ PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#Product}
 DisableDirPage=no
 DisableProgramGroupPage=yes
-DirExistsWarning=no
+DirExistsWarning=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0

@@ -1,0 +1,22 @@
+Kestrel
+Copyright (c) 2026 Kestrel contributors
+Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+See LICENSE for the full license text and CREDITS.md for the projects it builds on.
+
+------------------------------------------------------------------------------
+
+Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
+
+Atlas Package (Atlas + Mid-Layer + Loom)
+Copyright (c) 2026 Atlas Package Contributors
+
+This software is licensed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later). See the LICENSE file for the full license text.
+
+ATTRIBUTION REQUIREMENT (GPL-3.0 Section 7(b)):
+Any derivative work, fork, engine integration, or redistributed build that
+incorporates code, patches, or algorithms from the Atlas Package (Atlas,
+Mid-Layer, or Loom) MUST preserve this legal notice and include clear
+attribution to the Atlas Package in its CREDITS.md / documentation:
+
+    "Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later"

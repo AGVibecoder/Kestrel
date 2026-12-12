@@ -143,6 +143,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    // The chunk loader's lists (Atlas Package v2.2; nothing without `LARP_CHUNKS=1`).
+    super::chunks::save();
     super::created::save_used();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
@@ -319,6 +321,18 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+thread_local! {
+    /// How [`pipeline`] last created one on this thread: 1 from its blob, 2
+    /// compiled (for the chunk loader's `chunk-slow.tsv`).
+    static HOW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// How this thread's last creation went (1 blob, 2 compiled, 0 neither),
+/// cleared.
+pub(crate) fn last_how() -> u8 {
+    HOW.replace(0)
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -478,6 +492,7 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    HOW.set(1);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -522,6 +537,7 @@ pub(crate) fn pipeline(
     };
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
+    HOW.set(2);
     crate::host::trail(|| {
         format!(
             "pipeline blobs: made {} in {:.1} ms ({found})",

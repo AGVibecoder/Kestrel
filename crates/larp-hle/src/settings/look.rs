@@ -1002,8 +1002,8 @@ type Rgb = (u8, u8, u8);
 
 const PLUM_TL: Rgb = (0x1C, 0x0A, 0x20);
 const PLUM_BL: Rgb = (0x0C, 0x06, 0x10);
-const PLUM_TR: Rgb = (0x7E, 0x18, 0x3E);
-const PLUM_BR: Rgb = (0x38, 0x0B, 0x26);
+const PLUM_TR: Rgb = (0x33, 0x18, 0x38);
+const PLUM_BR: Rgb = (0x16, 0x0C, 0x24);
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
 const IVORY: Rgb = (0xFB, 0xF3, 0xED);
 const LILAC: Rgb = (0xFF, 0xA8, 0x8C);
@@ -1261,7 +1261,11 @@ impl Canvas {
             let c = mix_rgb(left, right, t);
             for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
                 let cy = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-                Self::put(px, w, h, x, y, c, cx * cy, true);
+                let radius = ((y1 - y0) * 0.21).min(14.0);
+                let dx = (radius - (x as f32 + 0.5 - x0).min(x1 - x as f32 - 0.5)).max(0.0);
+                let dy = (radius - (y as f32 + 0.5 - y0).min(y1 - y as f32 - 0.5)).max(0.0);
+                let cover = (radius + 0.5 - (dx*dx + dy*dy).sqrt()).clamp(0.0, 1.0);
+                if cover > 0.0 { Self::put(px, w, h, x, y, c, cx * cy * cover, true); }
             }
         }
     }
@@ -1476,9 +1480,10 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
+    let k = (w as f32 / 1500.0).min(h as f32 / 1390.0).min(1.45);
+    let (w,h) = ((1020.0*k).round() as u32,(1150.0*k).round() as u32);
     let mut c = Canvas::new(w, h, v.chinese)?;
-    let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
-    let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let geo = Geo { k, ox: 0.0, oy: 0.0, text: v.text };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
@@ -1499,13 +1504,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
+    let help_strong = (BODY_FACE, geo.px(24.0), 600);
 
     // The title, live status summary, and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    c.text(geo.x(105.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(32.0), 600), WHITE);
     let status_font = (BODY_FACE, geo.px(21.0), 400);
-    let fitted_status = c.fitted(&v.status_line, status_font, geo.s(1320.0));
-    c.text_right(geo.x(1887.0), geo.y(45.0), &fitted_status, status_font, IVORY);
+    let fitted_status = c.fitted(&v.status_line, status_font, geo.s(525.0));
+    c.text_right(geo.x(982.0), geo.y(45.0), &fitted_status, status_font, IVORY);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1513,7 +1518,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
-    let (room0, room1) = (geo.x(76.0), geo.x(985.0));
+    let (room0, room1) = (geo.x(76.0), geo.x(930.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
     let mut starts = Vec::with_capacity(widths.len());
@@ -1675,89 +1680,59 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
-        hy += step;
+    let accent = (85,246,223);
+    let text_font = (BODY_FACE, geo.px(22.0),400);
+    let context = v.foot_note.as_deref().unwrap_or(&v.help_title);
+    let title = c.fitted(context, help_strong, geo.s(735.0));
+    c.text_right(geo.x(976.0),geo.y(879.0),&title,help_strong,accent);
+    let help = v.notes.first().map_or_else(|| v.help_text.clone(), |note| format!("{}  {}",note.replace('\t'," "),v.help_text));
+    for (i,line) in c.wrap(&help,text_font,geo.s(940.0)).iter().take(4).enumerate(){
+        c.text(geo.x(34.0),geo.y(925.0+i as f32*32.0),line,text_font,IVORY);
     }
-    if v.options.len() > 1 {
-        hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
-            if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
-            }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
+    let mut right=geo.x(980.0);
+    for (word,key) in v.words.buttons.iter().rev(){
+        if right<geo.x(120.0){break;}
+        right=foot_button(&mut c,geo,right,geo.y(1090.0),word,*key,v.pad,geo.px(21.0))-geo.s(18.0);
+    }
+    if let Some(selected)=v.choosing {
+        c.rect(geo.x(25.0),geo.y(143.0),geo.x(998.0),geo.y(860.0),PLUM_BL,1.0,true);
+        c.text(geo.x(50.0),geo.y(190.0),&v.words.options,heading_font,accent);
+        let start=selected.saturating_sub(5).min(v.options.len().saturating_sub(11));
+        for (i,(option,current)) in v.options.iter().enumerate().skip(start).take(11){
+            let y=geo.y(250.0+(i-start) as f32*54.0);
+            if i==selected {c.rect(geo.x(40.0),y-geo.s(26.0),geo.x(977.0),y+geo.s(26.0),IVORY,1.0,true);}
+            let label=c.fitted(option,help_font,geo.s(880.0));
+            c.text(geo.x(64.0),y,&label,help_font,if i==selected{INK}else if *current{accent}else{WHITE});
         }
     }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
-    }
-
-    // The foot: what the menu says, and the buttons.
-    let foot_mid = geo.y(1036.0);
-    let foot_px = geo.px(30.0);
-    let mut right = geo.x(1884.0);
-    for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
-        right -= geo.s(36.0);
-    }
-    if let Some(note) = &v.foot_note {
-        let f = (BODY_FACE, geo.px(24.0), 400);
-        let beside = right - geo.x(33.0);
-        let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
-        let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
-    }
-
-    // Reset the tab? Over all of it.
     if v.ask_reset {
-        c.rect(0.0, 0.0, w as f32, h as f32, (0x4A, 0x0F, 0x2A), 1.0, true);
-        let big = (HEAD_FACE, geo.px(80.0), 400);
-        let mut yy = 448.0;
-        for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-            c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
-            yy += 86.0;
+        c.rect(0.0,geo.y(280.0),w as f32,geo.y(795.0),PLUM_BL,1.0,true);
+        for (i,line) in c.wrap(&v.words.reset_title,heading_font,geo.s(895.0)).iter().take(3).enumerate(){
+            c.text(geo.x(55.0),geo.y(345.0+52.0*i as f32),line,heading_font,PINK);
         }
-        let ly = yy - 86.0 + 53.0;
-        c.gradient(geo.x(480.0), geo.y(ly), geo.x(1130.0), geo.y(ly) + geo.s(2.0).max(1.0), PINK, mix_rgb(PINK, (0x4A, 0x0F, 0x2A), 0.8));
-        let mut ty = ly + 45.0;
-        for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-            c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
-            ty += 39.0;
+        for (i,line) in c.wrap(&v.words.reset_text,help_font,geo.s(895.0)).iter().take(5).enumerate(){
+            c.text(geo.x(55.0),geo.y(502.0+40.0*i as f32),line,help_font,WHITE);
         }
-        let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let right=foot_button(&mut c,geo,geo.x(955.0),geo.y(744.0),&v.words.no,'B',v.pad,geo.px(25.0));
+        foot_button(&mut c,geo,right-geo.s(30.0),geo.y(744.0),&v.words.yes,'A',v.pad,geo.px(25.0));
     }
-    Some((w, h, c.finish()))
+    let mut pixels=c.finish();
+    for y in 0..(geo.s(6.0) as u32).max(1){
+        for x in 0..w{
+            let [r,g,b]=larp_gpu::overlay::spectrum(x,w);
+            pixels[(y*w+x) as usize]=[r,g,b,255];
+        }
+    }
+    let size=geo.s(57.0) as u32;
+    for y in 0..size{
+        for x in 0..size{
+            let p=&mut pixels[((y+geo.s(17.0) as u32)*w+x+geo.s(30.0) as u32) as usize];
+            let [r,g,b]=larp_gpu::overlay::mark(x,y,size,[p[0],p[1],p[2]]);
+            *p=[r,g,b,255];
+        }
+    }
+    larp_gpu::overlay::round_panel(&mut pixels,w,h,geo.s(24.0).round() as u32);
+    Some((w,h,pixels))
 }
 
 #[cfg(test)]
@@ -1816,6 +1791,7 @@ mod tests {
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
+            assert_eq!(px[0][3], 0);
             assert!(px.iter().any(|p| p[3] == 255));
         }
         // The background is see-through.
@@ -1828,7 +1804,20 @@ mod tests {
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        let mut view=sample(false);
+        view.title=format!("KESTREL {}",larp_gpu::overlay::build_version());
+        view.tabs=["DISPLAY","CONTROLS","HUD","MEMORY","UPSCALING","GRAPHICS"].map(String::from).to_vec();
+        view.tab=0;
+        view.lines=vec![Line::Heading("OUTPUT".into())];
+        for (label,value) in [("Console","Series X"),("Window mode","Borderless"),("Resolution","3440 x 1440"),("Frame limit","60 FPS"),("V-Sync","Off"),("Gamma","1.00"),("Exposure","Default"),("Language","English")] {
+            view.lines.push(Line::Row{label:label.into(),value:value.into(),values:vec![],control:Control::Choice,dim:false,pending:false});
+        }
+        view.picked=3;view.notes.clear();view.foot_note=None;
+        view.help_title="Resolution".into();view.help_text="Choose the output resolution.".into();
+        let (w,h,px)=paint(&view,1920,1080).unwrap();
+        let mut raw = format!("{w} {h}\n").into_bytes();
+        raw.extend_from_slice(px.as_flattened());
+        std::fs::write(std::path::PathBuf::from(&path).with_extension("raw"),raw).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

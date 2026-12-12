@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>body{margin:0;background:#100b18;color:white;font:14px system-ui}#player{display:grid;place-items:center;width:100vw;height:100vh;border:0}</style>
+<div id="player">Connecting to YouTube…</div>
+<script>
+const ids=["xAgUYyosqVM", "5dPwBWvmcbQ", "hYvK824FQK8", "H3Aay-47ZT0", "Vb8V7o5TUyg", "eqQRPRcoIYo", "OJLnmTRMNF0", "yIu66zFBAl0", "3Ev1PQEm7ns", "joMjcNtxuTU", "1T6dmk9rMOU", "2FRnfzphm8s", "76R2Q9vObqI", "gYFKjHQyZzQ"];
+const send=value=>window.chrome.webview.postMessage(value);
+let player, ready=false, index=0, volume=40, muted=false, wanted=false;
+function levels(){
+  player.setVolume(volume);
+  if(muted)player.mute();else player.unMute();
+}
+function update(i,v,m,play){
+  const changed=index!==i;
+  index=i;volume=v;muted=m;wanted=play;
+  if(!ready)return;
+  levels();
+  if(changed)player.loadVideoById(ids[index]);
+  if(play)player.playVideo();else player.pauseVideo();
+}
+function onYouTubeIframeAPIReady(){
+  player=new YT.Player('player',{width:'100%',height:'100%',videoId:ids[index],
+    playerVars:{origin:location.origin,playsinline:1,controls:1},
+    events:{
+      onReady:()=>{ready=true;send('ready')},
+      onStateChange:e=>{
+        if(e.data===1)send('playing');
+        if(e.data===2)send('paused');
+        if(e.data===0)send('ended');
+      },
+      onAutoplayBlocked:()=>send('blocked'),
+      onError:e=>send('error'+e.data)
+    }});
+}
+setTimeout(()=>{if(!ready)send('timeout')},15000);
+</script>
+<script src="https://www.youtube.com/iframe_api" onerror="send('offline')"></script></html>

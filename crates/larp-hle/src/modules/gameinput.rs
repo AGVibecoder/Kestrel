@@ -331,7 +331,7 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     for (i, key) in KEYS.into_iter().enumerate() {
         let held = keys.iter().any(|k| k.virtual_key == key);
         if HELD[i].swap(held, Ordering::Relaxed) != held && held {
-            larp_gpu::overlay::perf::toggle();
+            larp_gpu::overlay::perf::toggle_mode(i == 0);
         }
     }
     keys.retain(|k| !KEYS.contains(&k.virtual_key));

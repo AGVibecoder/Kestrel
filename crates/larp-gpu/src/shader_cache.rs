@@ -137,6 +137,8 @@ fn build() -> &'static [u8; 32] {
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
+        hash.update(b"Kestrel-1.3.10-shaders-1");
+        hash.update(&[larp_shader::emit::host_native16() as u8]);
         for name in larp_shader::SWITCHES {
             hash.update(name.as_bytes());
             hash.update(b"=");
@@ -152,6 +154,20 @@ fn build() -> &'static [u8; 32] {
             hash.update(b"LARP_NO_LIVE_QUADS=");
             hash.update(value.as_bytes());
             hash.update(&[0]);
+        }
+        // And `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` as they come out on this host (Atlas
+        // Package shader options, on by default on an AMD card): nothing when off, so the keys
+        // of other hosts stay as they were.
+        if larp_shader::emit::loop_exit() {
+            hash.update(b"LARP_LOOP_EXIT=on\0");
+        }
+        if larp_shader::emit::join_edges() {
+            hash.update(b"LARP_JOIN_EDGES=on\0");
+        }
+        // And `LARP_SHADER_D2` as it comes out (Atlas Package v2.2 (GPL-3.0-or-later), Loom
+        // C47; off by default): nothing when off.
+        if larp_shader::emit::shader_d2() {
+            hash.update(b"LARP_SHADER_D2=on\0");
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());

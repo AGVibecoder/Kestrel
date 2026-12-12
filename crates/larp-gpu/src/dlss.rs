@@ -1,5 +1,5 @@
 //! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
-//! (on by default; `LARP_UPSCALER=off` leaves the title as it is).
+//! (on by default; `LARP_UPSCALER=off` requests native AA at 1:1).
 //!
 //! The title calls FidelityFX through four imports of
 //! `amd_fidelityfx_loader_xbox.dll`; `apps/larp` puts [`create_context`],
@@ -56,10 +56,9 @@ use crate::object::This;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
-/// `LARP_UPSCALER=off` leaves the title's own, unhooked.
+/// Off still needs the render-size hook to prevent the console's 2/3 scale.
 pub fn wanted() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER").map_or(true, |v| !v.trim().eq_ignore_ascii_case("off")))
+    true
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR.
@@ -137,6 +136,11 @@ fn asked_upscaler() -> u32 {
 }
 
 fn asked_for() -> u64 {
+    if ASKED_UPSCALER.load(Relaxed) == OWN {
+        // Use the packaged AA pass without any spatial scaling. Ignore stale quality modes.
+        let aa = [FSR, DLSS].into_iter().find(|&u| ready(u)).unwrap_or(OWN);
+        return u64::from(1.0_f32.to_bits()) | u64::from(aa) << UPSCALER_SHIFT;
+    }
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
@@ -324,6 +328,13 @@ pub fn answers() -> bool {
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
+    scaled_dimensions(width, height, scale)
+}
+
+fn scaled_dimensions(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if scale == 1.0 {
+        return (width, height);
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1348,7 +1359,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_pass(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
@@ -1524,4 +1535,12 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[test]
+fn native_render_matches_output_even_off_grid() {
+    for size in [(1920,1080), (3440,1440), (3840,2160), (1366,768)] {
+        assert_eq!(scaled_dimensions(size.0, size.1, 1.0), size);
+    }
+    assert_eq!(scaled_dimensions(3440,1440,0.5), (1728,720));
 }

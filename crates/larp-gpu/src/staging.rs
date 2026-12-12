@@ -174,6 +174,51 @@ impl Staging {
             a.sent_in = a.sent_in.max(number);
         }
     }
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C49
+    /// (`LARP_DMA_COPY_COALESCE`): the last piece cut, `[prev_offset,
+    /// prev_offset + prev_len)` of arena `arena`, at the tip of the current
+    /// arena, grown in place by `add_len` bytes: where the CPU writes them
+    /// (`prev_offset + prev_len`). No new piece (`waiting` stays); the next
+    /// cut stays on 16. `None` where it is not the tip, or would pass
+    /// [`ARENA_PIECE_MOST`] or the arena.
+    pub(crate) fn try_extend_last(&mut self, arena: usize, prev_offset: u64, prev_len: u64, add_len: u64) -> Option<*mut u8> {
+        if self.current != Some(arena) || prev_len == 0 || add_len == 0 {
+            return None;
+        }
+        let total_len = prev_len.checked_add(add_len)?;
+        if total_len > ARENA_PIECE_MOST {
+            return None;
+        }
+        let a = self.arenas.get_mut(arena)?;
+        let expected_used = prev_offset.checked_add(prev_len.max(1).next_multiple_of(16))?;
+        if a.used != expected_used {
+            return None;
+        }
+        let old_end = prev_offset.checked_add(prev_len)?;
+        let new_end = old_end.checked_add(add_len)?;
+        let new_used = new_end.next_multiple_of(16);
+        if new_used > arena_bytes() {
+            return None;
+        }
+        a.used = new_used;
+        // SAFETY: `[old_end, new_end)` is inside the arena's mapping
+        // (`arena_bytes()` bytes).
+        Some(unsafe { a.data.add(old_end as usize) })
+    }
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C49: where the CPU
+    /// writes piece `[offset, offset + len)` of arena `arena`, one not yet
+    /// taken by a submission, for bytes of the same range written again in
+    /// place (no second piece, no second copy).
+    pub(crate) fn try_reuse_exact(&self, arena: usize, offset: u64, len: u64) -> Option<*mut u8> {
+        let a = self.arenas.get(arena)?;
+        if offset.checked_add(len)? > arena_bytes() {
+            return None;
+        }
+        // SAFETY: `[offset, offset + len)` is inside the arena's mapping.
+        Some(unsafe { a.data.add(offset as usize) })
+    }
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of

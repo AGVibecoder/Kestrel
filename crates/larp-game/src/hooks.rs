@@ -295,6 +295,77 @@ pub struct Viewports {
     pub perspective: usize,
 }
 
+/// Whether the title is in play, for the pipeline chunk loader's player
+/// position (Atlas Package v2.2, GPL-3.0-or-later; `larp_gpu::pipeline`
+/// `chunks_install`). Kestrel takes the position itself from the camera of
+/// the viewport records ([`Viewports`]), which stands a few metres from the
+/// player; these two globals say when there is a world to stand in. Both
+/// are the ones `larp_hle::vehicle` reads (from Darner).
+#[derive(Debug, Clone, Copy)]
+pub struct PlayerPosition {
+    /// Offset in the image of the local player's pointer (0 before the
+    /// world is loaded).
+    pub local_player: usize,
+    /// Offset in the image of the front end's active flag (a byte, not 0
+    /// while the title's menus are up).
+    pub frontend_active: usize,
+}
+
+/// Whether the player is in a vehicle, guessed from how fast the camera
+/// travels (Kestrel has no in-vehicle flag the chunk loader can read
+/// safely from a thread of its own): in one at [`Self::ENTER_M_S`] or more
+/// over [`Self::WINDOW_S`] seconds (faster than a run; a camera turning
+/// around the player moves it far less over that time), out of it after
+/// [`Self::LEAVE_S`] seconds below [`Self::LEAVE_M_S`]. A jump (a load, a
+/// teleport) starts over.
+#[derive(Debug, Clone, Default)]
+pub struct VehicleGuess {
+    samples: std::collections::VecDeque<(f64, [f32; 3])>,
+    car: bool,
+    slow_since: Option<f64>,
+}
+
+impl VehicleGuess {
+    pub const WINDOW_S: f64 = 2.0;
+    pub const ENTER_M_S: f32 = 10.0;
+    pub const LEAVE_M_S: f32 = 2.0;
+    pub const LEAVE_S: f64 = 15.0;
+    /// Faster than any vehicle: a jump.
+    const JUMP_M_S: f32 = 150.0;
+
+    /// The position `p` at `t` seconds; whether in a vehicle now.
+    pub fn update(&mut self, t: f64, p: [f32; 3]) -> bool {
+        if let Some(&(t0, q)) = self.samples.back() {
+            let dt = (t - t0).max(1e-3) as f32;
+            if ((p[0] - q[0]).hypot(p[1] - q[1])) / dt > Self::JUMP_M_S {
+                self.samples.clear();
+                self.slow_since = None;
+            }
+        }
+        self.samples.push_back((t, p));
+        while self.samples.len() > 2 && self.samples.front().is_some_and(|(t0, _)| t - t0 > Self::WINDOW_S) {
+            self.samples.pop_front();
+        }
+        let Some(&(t0, q)) = self.samples.front() else { return self.car };
+        if t - t0 < Self::WINDOW_S * 0.75 {
+            return self.car;
+        }
+        let speed = (p[0] - q[0]).hypot(p[1] - q[1]) / (t - t0) as f32;
+        if speed >= Self::ENTER_M_S {
+            self.car = true;
+            self.slow_since = None;
+        } else if speed < Self::LEAVE_M_S {
+            let since = *self.slow_since.get_or_insert(t);
+            if t - since >= Self::LEAVE_S {
+                self.car = false;
+            }
+        } else {
+            self.slow_since = None;
+        }
+        self.car
+    }
+}
+
 /// The title's two stores of render-target memory sized for the console
 /// it sees, each fixed at start and never grown, each ending the title at
 /// a break when a set of targets does not fit. Offsets in the image.
@@ -1210,6 +1281,8 @@ pub struct Hooks {
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
+    /// When there is a world for the chunk loader's position (Atlas).
+    pub player_position: Option<PlayerPosition>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
     /// return). Its callers: the structure arena's block (`xmem_bvh_arena_create_q`), each top
@@ -1620,6 +1693,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         camera: 0xC0,
         perspective: 0x6D0,
     }),
+    // LOCAL_PLAYER and UI_FRONTEND_ACTIVE of `larp_hle::vehicle`.
+    player_position: Some(PlayerPosition { local_player: 0xAB5_6E38, frontend_active: 0x984_8C01 }),
     subrender: Some(&crate::subrender::SUBRENDER),
     capacities: Some(Capacities {
         wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
@@ -2012,5 +2087,47 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// A walk and a camera swinging round stay on foot; a drive is in a
+    /// vehicle, and stays so through a stop at lights; a long stop leaves it.
+    #[test]
+    fn the_vehicle_guess_follows_the_speed() {
+        let mut g = VehicleGuess::default();
+        let mut t = 0.0;
+        let mut x = 0.0f32;
+        // Running at 7 m/s with the camera swinging 4 m either way.
+        for i in 0..40 {
+            t += 0.25;
+            x += 7.0 * 0.25;
+            let swing = if i % 2 == 0 { 4.0 } else { -4.0 };
+            assert!(!g.update(t, [x, swing, 0.0]), "on foot at {t}");
+        }
+        // Driving at 20 m/s.
+        for _ in 0..20 {
+            t += 0.25;
+            x += 20.0 * 0.25;
+            g.update(t, [x, 0.0, 0.0]);
+        }
+        assert!(g.update(t + 0.25, [x + 5.0, 0.0, 0.0]));
+        x += 5.0;
+        t += 0.25;
+        // Stopped 10 s: still in it.
+        for _ in 0..40 {
+            t += 0.25;
+            assert!(g.update(t, [x, 0.0, 0.0]));
+        }
+        // Stopped 20 s more: out of it.
+        for _ in 0..80 {
+            t += 0.25;
+            g.update(t, [x, 0.0, 0.0]);
+        }
+        assert!(!g.update(t + 0.25, [x, 0.0, 0.0]));
+        // A teleport is no drive.
+        let mut g = VehicleGuess::default();
+        for i in 0..20 {
+            let p = if i >= 10 { [5000.0 + (i - 10) as f32, 0.0, 0.0] } else { [i as f32, 0.0, 0.0] };
+            assert!(!g.update(f64::from(i) * 0.25, p));
+        }
     }
 }

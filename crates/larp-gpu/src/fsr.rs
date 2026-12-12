@@ -421,7 +421,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut code = ffx::ERROR;
     let mut ran = false;
     let mut between = None;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_pass(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
         // Each resource stated as the title states it, where that holds

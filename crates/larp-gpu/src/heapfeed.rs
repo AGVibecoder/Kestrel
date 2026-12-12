@@ -359,10 +359,43 @@ fn queue_into(
     made: &mut Option<Made>,
 ) -> Result<(), Want> {
     let len = (to - from) as u64;
+    let at = (from - start) as u64;
+    // Atlas Package v2.2 (GPL-3.0-or-later), Loom C49
+    // (`LARP_DMA_COPY_COALESCE`): bytes right behind the last copy queued
+    // here (in the card buffer and at the tip of its arena) grow that copy;
+    // the same range again is written over it. Only while no [`SEQ`] number
+    // was given out since the last copy's (one is used up here): the
+    // shards' copies keep the order the bytes were taken in.
+    if crate::perf_flags::dma_copy_coalesce()
+        && let Some((seq, last)) = queued.last_mut()
+        && let Some(arena) = last.arena
+    {
+        let next = seq.wrapping_add(1);
+        let grows = last.at.checked_add(last.len) == Some(at);
+        let again = last.at == at && last.len == len;
+        // (A number used up with no copy behind it is a gap in the order,
+        // nothing more.)
+        if (grows || again) && SEQ.compare_exchange(next, next + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let dst = if grows {
+                staging.try_extend_last(arena, last.offset, last.len, len)
+            } else {
+                staging.try_reuse_exact(arena, last.offset, last.len)
+            };
+            if let Some(dst) = dst {
+                take(from, dst, to - from);
+                if grows {
+                    last.len += len;
+                }
+                QUEUED.store(true, Ordering::Release);
+                DMA_COALESCED.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+    }
     let Piece { buffer, offset, data, arena } = staging.cut_from(len, made)?;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     take(from, data, to - from);
-    queued.push((seq, Queued { buffer, offset, arena, at: (from - start) as u64, len }));
+    queued.push((seq, Queued { buffer, offset, arena, at, len }));
     QUEUED.store(true, Ordering::Release);
     Ok(())
 }
@@ -429,6 +462,16 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Atlas Package v2.2 (GPL-3.0-or-later), Loom C49: announcements that grew
+/// or wrote over the last copy queued instead of queueing one, since the
+/// last report ([`take_dma_coalesced`]).
+static DMA_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+/// [`DMA_COALESCED`], taken (the Loom report line, `crate::draw`).
+pub(crate) fn take_dma_coalesced() -> u64 {
+    DMA_COALESCED.swap(0, Ordering::Relaxed)
+}
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -2004,6 +2047,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             class: CopyClass::Heap,
             to: buffer.clone(),
             from: q.buffer.clone(),
+            upload_guard: None,
             offset: q.offset,
             at: q.at,
             len: q.len,

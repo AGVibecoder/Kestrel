@@ -1,4 +1,4 @@
-// Leonida AMD Launcher: a first-run setup, a play page and a settings page.
+﻿// Leonida AMD Launcher: a first-run setup, a play page and a settings page.
 // Every choice is saved to launcher-settings.ini (the same keys the earlier
 // launcher wrote, so old settings carry over) as soon as it changes.
 // Built with the .NET Framework's csc (C# 5): no string interpolation, no ?.
@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -30,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v1.3.8";
+        public const string Version = "v1.3.10.7";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -86,6 +87,13 @@ namespace GameLauncher
         }
 
         public static Opt Get(string key) { return ByKey[key]; }
+        public static readonly List<string> AtlasKeys = new List<string>();
+        private static void AtlasToggle(string key, bool def)
+        {
+            AtlasKeys.Add(key);
+            string label = key.Replace('_', ' ');
+            Toggle(key, char.ToUpperInvariant(label[0]) + label.Substring(1), def, "Atlas Package option LARP_" + key.ToUpperInvariant());
+        }
 
         static Opts()
         {
@@ -117,8 +125,8 @@ namespace GameLauncher
 
             // Graphics
             Add("upscaler", "Upscaler", Kind.Choice, InGame,
-                "AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
-                G(), C("AMD FSR", "fsr"), C("Off", "off"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
+                "Off renders at full resolution with native anti-aliasing. AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
+                G(), C("AMD FSR", "fsr"), C("Off (Native AA)", "off"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
             Add("upscaler_mode", "Upscaler quality", Kind.Choice, InGame,
                 "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
                 G(), C("Native", "native"), C("Ultra quality", "ultra quality"), C("Quality", "quality"),
@@ -184,14 +192,71 @@ namespace GameLauncher
                 G(), C("On", "on"), C("Off", "off"));
 
             // Performance
+            AtlasKeys.Add("chunks");
+            Toggle("chunks", "Chunks", false, "Build nearby pipelines while moving. Turning this on switches Compile all to Standard. Selecting Compile all turns Chunks off.");
+            AtlasKeys.Add("chunks_active");
+            Toggle("chunks_active", "Chunk activity logs", false, "Records use over time. Works independently of the chunk loader.");
+            AtlasKeys.Add("chunks_release");
+            Toggle("chunks_release", "Release distant chunks", false, "Enables Chunks and releases distant pipelines. Enabling Chunks starts with release on.");
+            AtlasToggle("chunks_lead", true);
+            AtlasToggle("tex_links", false);
+            AtlasToggle("midlayer_budget", false);
+            AtlasToggle("vram_line", false);
+            AtlasToggle("shader_d2", false);
+            AtlasToggle("fixed_state_cache", true);
+            AtlasToggle("host_ia_cache", true);
+            AtlasToggle("delta_root_constants", true);
+            AtlasToggle("empty_work_skip", true);
+            AtlasToggle("entry_cache", true);
+            AtlasToggle("upload_pool", true);
+            AtlasToggle("wddm_batch", true);
+            AtlasToggle("dma_copy_coalesce", true);
+            AtlasKeys.Add("compute_chain");
+            Toggle("compute_chain", "Compute chain", false, "Basic compute barriers. Replaces Compute chain tex.");
+            AtlasKeys.Add("compute_chain_tex");
+            Toggle("compute_chain_tex", "Compute chain tex", false, "Extends Compute chain to compatible textures. Replaces the basic mode.");
+            AtlasKeys.Add("barrier_coalesce");
+            Toggle("barrier_coalesce", "Barrier coalesce", false, "Merge consecutive barriers without deferred graphics sync. Replaces Sync after compute.");
+            AtlasKeys.Add("sync_after_compute");
+            Toggle("sync_after_compute", "Sync after compute", false, "Includes barrier coalescing and defers graphics sync. Replaces Barrier coalesce.");
+            AtlasToggle("narrow_indirect", false);
+            AtlasToggle("scoped_copy_barrier", false);
+            AtlasToggle("deep_barriers", true);
+            AtlasToggle("copy_batch_barriers", true);
+            AtlasToggle("rt_narrow_barriers", false);
+            AtlasToggle("rt_parallel_blas", true);
+            AtlasToggle("smart_split", true);
+            AtlasKeys.Add("chunks_atlas");
+            Add("chunks_atlas", "Atlas pipeline tables", Kind.Choice, "0", "On and Atlas only enable Chunks and switch Compile all to Standard. Atlas only ignores learned cells.", C("Off", "0"), C("On", "1"), C("Atlas only", "only"));
+            AtlasKeys.Add("chunks_max");
+            AtlasKeys.Add("tex_atlas");
+            Add("tex_atlas", "Atlas texture map", Kind.Choice, "auto", "Use the bundled texture map when the Mid-Layer budget is enabled.", C("Automatic", "auto"), C("On", "1"), C("Off", "0"));
+            Add("chunks_max", "Chunk pipeline limit", Kind.Text, "8000", "Maximum pipelines prepared for nearby cells.");
             Add("pipeline_mode", "Shader compiling", Kind.Choice, "compile-all",
-                "Compile all: every shader pipeline is built at the start and kept in memory (a longer first start, up to ~12 GB of RAM): no shader hitches in play. " +
+                "Compile all keeps known pipelines in memory and turns off Chunks, Release distant chunks and Atlas pipeline tables. New content can introduce new pipelines. " +
                 "Used first: builds the ones you have played with, so AMD's shader cache keeps them. Standard: each is loaded when first used.",
                 C("Standard", "default"), C("Used first", "used-first"), C("Compile all", "compile-all"));
             Add("preload_threads", "Compile threads", Kind.Choice, "high",
                 "How many CPU threads build shaders at the start.",
                 C("High", "high"), C("Max", "max"), C("Medium", "medium"), C("Low", "low"));
             Toggle("pipeline_wait", "Anti-hitch shader wait", false, "Waits up to 8 ms for a shader being built instead of a longer stall.");
+            // Atlas Package v2.2 (Atlas, Mid-Layer, Loom; GPL-3.0-or-later): shader options and queue mode.
+            Add("native_f16", "Native FP16 math", Kind.Choice, "auto",
+                "Use native half precision for compatible operations on supported GPUs. Auto enables it on AMD. Changing this rebuilds shaders.",
+                C("Auto (AMD)", "auto"), C("On", "on"), C("Off", "off"));
+            Toggle("fast_permute", "Fast byte and register selection", true,
+                "Use SAS 1.6 shader translation for byte permutations and indexed reads. Changing this rebuilds shaders.");
+            Add("shader_loop_exit", "Shader loop exits", Kind.Choice, "auto",
+                "LARP_LOOP_EXIT: a loop stopped by its iteration limit leaves through its own exit, not a return inside the loop, so AMD's shader compiler keeps fewer registers live. " +
+                "Auto turns it on for AMD cards. Changing it recompiles shaders once.",
+                C("Auto (on for AMD)", "auto"), C("On", "on"), C("Off", "off"));
+            Add("shader_join_edges", "Shader join edges", Kind.Choice, "auto",
+                "LARP_JOIN_EDGES: empty edge blocks are dropped so a loop has one exit block, as Microsoft's compiler writes it. Exact: nothing else changes. " +
+                "Auto turns it on for AMD cards. Changing it recompiles shaders once.",
+                C("Auto (on for AMD)", "auto"), C("On", "on"), C("Off", "off"));
+            Toggle("one_queue", "Single GPU queue", false,
+                "LARP_ONE_QUEUE: the game's compute work runs on the graphics queue in submit order instead of a second queue. " +
+                "The Atlas Package recommends it on PC (measured on NVIDIA); off keeps Kestrel's two queues.");
             Add("stream_budget", "Stream budget (MB)", Kind.Text, "default", "Memory for streamed assets; \"default\" lets the game choose.");
             Toggle("high_fps_detail", "High FPS tweaks (0.85 / 1.35)", false,
                 "Standalone toggle for the 7 High FPS world-detail tweaks: LOD 0.85, small cull 1.35, grass 0.75, trees med, vehicle bias 0.5, HD cars 1, particles med (saved to settings.ini, also toggleable live in F1).");
@@ -231,7 +296,7 @@ namespace GameLauncher
             Toggle("diag_log", "Diagnostic log", false, "Writes logs\\diag-*.log: one line a second and every hitch.");
             Toggle("diag_frames", "Diagnostic log: every frame", false, "A line for every frame in the diagnostic log.");
             Toggle("cpu_profile", "CPU profile", false, "Writes where CPU time goes into the diagnostic log every 30 seconds. Costs a few % of one core.");
-            Add("overrides", "Extra launch variables", Kind.Text, "", "KEY=VALUE; KEY2=VALUE2. Applied last, so they win over everything above.");
+            Add("overrides", "Extra launch variables", Kind.Text, "", "KEY=VALUE; KEY2=VALUE2. Applied last. Full preload takes priority over Chunks and extended barrier modes override basic modes.");
         }
     }
 
@@ -239,18 +304,18 @@ namespace GameLauncher
     {
         public static readonly SolidColorBrush Bg = B("#09090C");
         public static readonly SolidColorBrush Rail = B("#0E0E12");
-        public static readonly SolidColorBrush Panel = B("#131318");
+        public static readonly SolidColorBrush Panel = B("#261D34");
         public static readonly SolidColorBrush RowHover = B("#1A1A21");
-        public static readonly SolidColorBrush Line = B("#23232B");
-        public static readonly SolidColorBrush Input = B("#0C0C10");
+        public static readonly SolidColorBrush Line = B("#43344D");
+        public static readonly SolidColorBrush Input = B("#1C152A");
         public static readonly SolidColorBrush Text = B("#F4F4F5");
-        public static readonly SolidColorBrush Muted = B("#A1A1AA");
+        public static readonly SolidColorBrush Muted = B("#D7CDE2");
         public static readonly SolidColorBrush Dim = B("#6B6B76");
-        public static readonly SolidColorBrush Red = B("#E8304A");
-        public static readonly SolidColorBrush RedHover = B("#F4475F");
+        public static readonly SolidColorBrush Red = B("#CE3F73");
+        public static readonly SolidColorBrush RedHover = B("#F05583");
         public static readonly SolidColorBrush RedDown = B("#C21F37");
         public static readonly SolidColorBrush Amber = B("#F5B544");
-        public static readonly SolidColorBrush Green = B("#4ADE80");
+        public static readonly SolidColorBrush Green = B("#54FFE6");
         public static readonly FontFamily Ui = new FontFamily("Segoe UI");
         public static readonly FontFamily Heavy = new FontFamily("Segoe UI Black");
         public static readonly FontFamily Semi = new FontFamily("Segoe UI Semibold");
@@ -265,19 +330,78 @@ namespace GameLauncher
         public static Color Col(string hex) { return (Color)ColorConverter.ConvertFromString(hex); }
     }
 
-    public class LauncherWindow : Window
+    internal static class PerformanceRules
+    {
+        // A saved file has no click order. Preserve full preload and the
+        // effective barrier paths that the runtime would already have used.
+        internal static bool Resolve(Dictionary<string, string> settings, string changed)
+        {
+            bool dirty = false;
+            Func<string, string> get = k => settings.ContainsKey(k) ? settings[k] : Opts.Get(k).Default;
+            Action<string, string> put = (k, v) => {
+                if (get(k) != v) { settings[k] = v; dirty = true; }
+            };
+            bool child = (changed == "chunks_atlas" && get("chunks_atlas") != "0")
+                      || (changed == "chunks_release" && get("chunks_release") == "1");
+            if (child && get("chunks") != "1") {
+                put("chunks", "1");
+                put("chunks_release", "1");
+            }
+            if (changed == "chunks" && get("chunks") == "1") put("chunks_release", "1");
+            if (get("pipeline_mode") == "compile-all" && get("chunks") == "1") {
+                if (child || changed == "chunks") put("pipeline_mode", "default");
+                else put("chunks", "0");
+            }
+            if (get("chunks") != "1") {
+                put("chunks_release", "0");
+                put("chunks_atlas", "0");
+            } else if (!settings.ContainsKey("chunks_release")) put("chunks_release", "1");
+            // barriers.rs uses chain || chain_tex and coalesce || sync_after_compute.
+            if (get("compute_chain") == "1" && get("compute_chain_tex") == "1")
+                put(changed == "compute_chain" ? "compute_chain_tex" : "compute_chain", "0");
+            if (get("barrier_coalesce") == "1" && get("sync_after_compute") == "1")
+                put(changed == "barrier_coalesce" ? "sync_after_compute" : "barrier_coalesce", "0");
+            return dirty;
+        }
+
+        internal static string Prepare(System.Collections.Specialized.StringDictionary env, bool preloadOnly)
+        {
+            Func<string, bool> on = k => {
+                string v = (env["LARP_" + k] ?? "").Trim();
+                return v == "1" || v == "on";
+            };
+            if (preloadOnly || on("PRELOAD") || on("PIPELINE_KEEP_ALL") || on("PIPELINE_BUILD_ALL"))
+                env["LARP_CHUNKS"] = "0";
+            if (!on("CHUNKS")) {
+                env["LARP_CHUNKS_RELEASE"] = "0";
+                env["LARP_CHUNKS_ATLAS"] = "0";
+            }
+            if (on("COMPUTE_CHAIN_TEX")) env["LARP_COMPUTE_CHAIN"] = "0";
+            if (on("SYNC_AFTER_COMPUTE")) env["LARP_BARRIER_COALESCE"] = "0";
+            // Only record known performance flags. Never log arbitrary environment values.
+            string[] keys = { "PIPELINE_KEEP_ALL", "PIPELINE_BUILD_ALL", "PIPELINE_USED_ONLY",
+                "CHUNKS", "CHUNKS_RELEASE", "CHUNKS_ACTIVE", "CHUNKS_ATLAS", "CHUNKS_LEAD",
+                "COMPUTE_CHAIN", "COMPUTE_CHAIN_TEX", "BARRIER_COALESCE", "SYNC_AFTER_COMPUTE",
+                "SHADER_D2", "MIDLAYER_BUDGET", "TEX_LINKS", "NATIVE_F16", "FAST_PERMUTE" };
+            return "Performance settings: " + string.Join(" ", keys.Select(k =>
+                k + "=" + (env["LARP_" + k] == null ? "auto" :
+                (env["LARP_" + k] == "only" ? "only" : (on(k) ? "1" : "0")))).ToArray()) + Environment.NewLine;
+        }
+    }
+
+    public partial class LauncherWindow : Window
     {
         [DllImport("dwmapi.dll", PreserveSig = true)]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
 
         private readonly string _appDir;
-        private readonly string _binDir;
-        private readonly string _appExe;
-        private readonly string _settingsIni;
+        private string _binDir;
+        private string _appExe;
+        private string _settingsIni;
         private readonly string _gameDirTxt;
-        private readonly string _optionsIni;
-        private readonly string _controlsIni;
-        private readonly string _logFile;
+        private string _optionsIni;
+        private string _controlsIni;
+        private string _logFile;
 
         // Every setting's value by key (the ini's other keys kept as read).
         private readonly Dictionary<string, string> _s = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -326,7 +450,7 @@ namespace GameLauncher
             _logFile = System.IO.Path.Combine(_appDir, "logs", "play.log");
             _localVersion = ReadLocalVersion();
 
-            Title = Brand.Name;
+            Title = Brand.Name + "   /   " + ("Kestrel " + Brand.Version);
             Width = 1180;
             Height = 720;
             ResizeMode = ResizeMode.CanMinimize;
@@ -343,7 +467,7 @@ namespace GameLauncher
                 CaptionHeight = 40,
                 ResizeBorderThickness = new Thickness(0),
                 GlassFrameThickness = new Thickness(0),
-                CornerRadius = new CornerRadius(0),
+                CornerRadius = new CornerRadius(14),
                 UseAeroCaptionButtons = false
             });
 
@@ -354,12 +478,21 @@ namespace GameLauncher
             }
 
             ApplyStyles();
+            if (!File.Exists(_settingsIni))
+            {
+                foreach (var pair in Recommended) _s[pair[0]] = pair[1];
+                var screen = WinForms.Screen.PrimaryScreen.Bounds;
+                string res = screen.Width + "x" + screen.Height;
+                if (Opts.ByKey["resolution"].Choices.Any(c => c.Value == res)) _s["resolution"] = res;
+            }
             LoadSettings();
+            if(AutoHor()) SaveSettings();
+            if (PerformanceRules.Resolve(_s, null)) SaveSettings();
             Content = BuildShell();
             Show(Get("setup_done") == "1" ? "play" : "setup");
 
             SourceInitialized += delegate { DarkFrame(); };
-            Closing += delegate { SaveSettings(); };
+            Closing += (sender, e) => { if (_importing) {e.Cancel=true; Message("Wait for the import to finish.");} else SaveSettings(); };
 
             CleanupPendingUpdateDir();
             CheckForUpdatesAsync(false);
@@ -375,9 +508,11 @@ namespace GameLauncher
             return Opts.ByKey.TryGetValue(key, out o) ? o.Default : "";
         }
 
+        private bool _performanceChanged;
         private void Set(string key, string value)
         {
             _s[key] = value;
+            _performanceChanged = PerformanceRules.Resolve(_s, key) | (key=="resolution" && AutoHor());
             SaveSettings();
         }
 
@@ -496,8 +631,19 @@ namespace GameLauncher
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
                 int on = 1;
                 DwmSetWindowAttribute(hwnd, 20, ref on, sizeof(int));
+                int rounded=2;
+                DwmSetWindowAttribute(hwnd,33,ref rounded,sizeof(int));
             }
             catch { }
+        }
+
+        private static void RoundClip(FrameworkElement element,double radius)
+        {
+            element.SizeChanged += delegate {
+                var clip=new RectangleGeometry(new Rect(0,0,element.ActualWidth,element.ActualHeight),radius,radius);
+                clip.Freeze();
+                element.Clip=clip;
+            };
         }
 
         private void ApplyStyles()
@@ -508,6 +654,18 @@ namespace GameLauncher
             Resources[SystemColors.HighlightTextBrushKey] = Brushes.White;
             Resources[SystemColors.ControlBrushKey] = Pal.Panel;
             Resources[SystemColors.ControlTextBrushKey] = Pal.Text;
+            Resources[typeof(TextBox)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
+<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='TextBox'>
+  <Setter Property='Template'>
+    <Setter.Value>
+      <ControlTemplate TargetType='TextBox'>
+        <Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}' CornerRadius='9'>
+          <ScrollViewer Name='PART_ContentHost' VerticalAlignment='{TemplateBinding VerticalContentAlignment}'/>
+        </Border>
+      </ControlTemplate>
+    </Setter.Value>
+  </Setter>
+</Style>");
             Resources[typeof(ScrollBar)] = (Style)System.Windows.Markup.XamlReader.Parse(@"
 <Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='ScrollBar'>
   <Setter Property='Width' Value='6'/>
@@ -520,7 +678,7 @@ namespace GameLauncher
             <Thumb>
               <Thumb.Template>
                 <ControlTemplate TargetType='Thumb'>
-                  <Border Background='#3A3A44' CornerRadius='3'/>
+                  <Border Background='#8D7399' CornerRadius='3'/>
                 </ControlTemplate>
               </Thumb.Template>
             </Thumb>
@@ -530,24 +688,6 @@ namespace GameLauncher
     </Setter.Value>
   </Setter>
 </Style>");
-        }
-
-        private UIElement BuildShell()
-        {
-            var root = new Grid();
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(236) });
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            root.Children.Add(BuildRail());
-
-            _content = new Grid { ClipToBounds = true };
-            Grid.SetColumn(_content, 1);
-            root.Children.Add(_content);
-
-            var caption = WindowButtons();
-            Grid.SetColumn(caption, 1);
-            root.Children.Add(caption);
-            return root;
         }
 
         private UIElement WindowButtons()
@@ -585,103 +725,6 @@ namespace GameLauncher
             return b;
         }
 
-        private UIElement BuildRail()
-        {
-            var rail = new Grid { Background = Pal.Rail };
-            rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            rail.Children.Add(new Border
-            {
-                BorderBrush = Pal.Line,
-                BorderThickness = new Thickness(0, 0, 1, 0),
-                IsHitTestVisible = false
-            });
-            Grid.SetRowSpan((UIElement)rail.Children[0], 3);
-
-            var brand = new StackPanel { Margin = new Thickness(26, 30, 20, 34) };
-            var logo = LogoImage(112);
-            logo.HorizontalAlignment = HorizontalAlignment.Left;
-            brand.Children.Add(logo);
-            rail.Children.Add(brand);
-
-            var nav = new StackPanel();
-            nav.Children.Add(NavItem("play", "Play"));
-            nav.Children.Add(NavItem("settings", "Settings"));
-            nav.Children.Add(NavItem("setup", "Setup"));
-            Grid.SetRow(nav, 1);
-            rail.Children.Add(nav);
-
-            var foot = new StackPanel { Margin = new Thickness(28, 0, 20, 22) };
-            foot.Children.Add(RailLink("Install folder", delegate { OpenExplorer(_appDir); }));
-            foot.Children.Add(RailLink("Import savefile", delegate { if (Get("setup_done") == "1") { _settingsTab = "game"; Show("settings"); } else { ImportSavesFromPicker(); } }));
-            foot.Children.Add(RailLink("Play log", delegate { OpenLog(); }));
-            foot.Children.Add(RailLink("Zip logs for a report", delegate { RunZipLogs(); }));
-            foot.Children.Add(RailLink("Report a problem on GitHub", delegate { ShowIssueReport(); }));
-            foot.Children.Add(RailLink("Edit controls.ini", delegate { OpenInEditor(_controlsIni); }));
-
-            _updateLink = new TextBlock
-            {
-                Text = "Check for updates",
-                FontSize = 12.5,
-                Foreground = Pal.Muted,
-                Margin = new Thickness(0, 6, 0, 3),
-                Cursor = Cursors.Hand,
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
-            _updateLink.MouseEnter += delegate
-            {
-                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Text;
-            };
-            _updateLink.MouseLeave += delegate
-            {
-                if (!_updateDownloading && string.IsNullOrEmpty(_latestUrl)) _updateLink.Foreground = Pal.Muted;
-            };
-            _updateLink.MouseLeftButtonUp += delegate { OnUpdateLinkClicked(); };
-            foot.Children.Add(_updateLink);
-
-            foot.Children.Add(new Border { Height = 1, Background = Pal.Line, Margin = new Thickness(0, 12, 0, 12) });
-            foot.Children.Add(new TextBlock { Text = "Built on an AMD system", FontSize = 11.5, Foreground = Pal.Muted });
-            _versionBadge = new TextBlock { Text = _localVersion + " · " + BuildBadge(), FontSize = 11, Foreground = Pal.Dim, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-            foot.Children.Add(_versionBadge);
-            Grid.SetRow(foot, 2);
-            rail.Children.Add(foot);
-            return rail;
-        }
-
-        private Border NavItem(string page, string label)
-        {
-            var text = new TextBlock
-            {
-                Text = label,
-                FontFamily = Pal.Semi,
-                FontSize = 17,
-                Foreground = Pal.Muted,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            var bar = new Border { Width = 3, Background = Pal.Red, HorizontalAlignment = HorizontalAlignment.Left, Visibility = Visibility.Hidden };
-            var g = new Grid();
-            g.Children.Add(bar);
-            text.Margin = new Thickness(26, 0, 0, 0);
-            g.Children.Add(text);
-            var b = new Border { Height = 46, Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = g, Tag = page };
-            b.MouseEnter += delegate
-            {
-                if (_page != page && (page == "setup" || Get("setup_done") == "1")) text.Foreground = Pal.Text;
-            };
-            b.MouseLeave += delegate
-            {
-                if (_page != page) text.Foreground = Pal.Muted;
-            };
-            b.MouseLeftButtonUp += delegate
-            {
-                if (page != "setup" && Get("setup_done") != "1") return;
-                Show(page);
-            };
-            _navItems.Add(b);
-            return b;
-        }
-
         private UIElement RailLink(string label, MouseButtonEventHandler click)
         {
             var t = new TextBlock { Text = label, FontSize = 12.5, Foreground = Pal.Muted, Margin = new Thickness(0, 3, 0, 3), Cursor = Cursors.Hand };
@@ -690,32 +733,6 @@ namespace GameLauncher
             t.MouseLeftButtonUp += click;
             return t;
         }
-
-        private void Show(string page)
-        {
-            if (page != "setup" && Get("setup_done") != "1") page = "setup";
-            _page = page;
-            bool done = Get("setup_done") == "1";
-            foreach (var n in _navItems)
-            {
-                string tag = (string)n.Tag;
-                bool on = tag == page;
-                bool locked = !done && tag != "setup";
-                var g = (Grid)n.Child;
-                ((Border)g.Children[0]).Visibility = on ? Visibility.Visible : Visibility.Hidden;
-                ((TextBlock)g.Children[1]).Foreground = on ? Pal.Text : Pal.Muted;
-                n.Opacity = locked ? 0.35 : 1.0;
-                n.Cursor = locked ? Cursors.Arrow : Cursors.Hand;
-                n.Background = on ? Pal.Panel : Brushes.Transparent;
-            }
-            _content.Children.Clear();
-            _playButton = null;
-            if (page == "play") _content.Children.Add(BuildPlay());
-            else if (page == "settings") _content.Children.Add(BuildSettings());
-            else { _setupStep = 0; _content.Children.Add(BuildSetup()); }
-        }
-
-        // ---------------------------------------------------------------- art
 
         private Image LogoImage(double size)
         {
@@ -737,182 +754,6 @@ namespace GameLauncher
             }
             catch { }
             return img;
-        }
-
-        // A sunset over the sea with palms, drawn: the logo's colours.
-        private UIElement Sunset()
-        {
-            var art = new Grid { ClipToBounds = true };
-            art.RowDefinitions.Add(new RowDefinition { Height = new GridLength(70, GridUnitType.Star) });
-            art.RowDefinitions.Add(new RowDefinition { Height = new GridLength(30, GridUnitType.Star) });
-
-            var sky = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            sky.GradientStops.Add(new GradientStop(Pal.Col("#0D0517"), 0));
-            sky.GradientStops.Add(new GradientStop(Pal.Col("#3A0B30"), 0.38));
-            sky.GradientStops.Add(new GradientStop(Pal.Col("#9C1B45"), 0.72));
-            sky.GradientStops.Add(new GradientStop(Pal.Col("#F0573F"), 1));
-            art.Children.Add(new Border { Background = sky });
-
-            var sea = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            sea.GradientStops.Add(new GradientStop(Pal.Col("#2A0A22"), 0));
-            sea.GradientStops.Add(new GradientStop(Pal.Col("#0A0610"), 1));
-            var seaBox = new Border { Background = sea };
-            Grid.SetRow(seaBox, 1);
-            art.Children.Add(seaBox);
-
-            // The sun, cut by bands towards the horizon.
-            var sunFill = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FFD66E"), 0));
-            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FF8A3D"), 0.5));
-            sunFill.GradientStops.Add(new GradientStop(Pal.Col("#FF3D6E"), 1));
-            var bands = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            double[] cuts = { 0.56, 0.585, 0.64, 0.67, 0.72, 0.76, 0.80, 0.85, 0.88, 0.94 };
-            bands.GradientStops.Add(new GradientStop(Colors.Black, 0));
-            for (int i = 0; i < cuts.Length; i++)
-            {
-                Color from = i % 2 == 0 ? Colors.Black : Colors.Transparent;
-                Color to = i % 2 == 0 ? Colors.Transparent : Colors.Black;
-                bands.GradientStops.Add(new GradientStop(from, cuts[i]));
-                bands.GradientStops.Add(new GradientStop(to, cuts[i]));
-            }
-            var sun = new Ellipse
-            {
-                Width = 330,
-                Height = 330,
-                Fill = sunFill,
-                OpacityMask = bands,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 130, -92)
-            };
-            art.Children.Add(new Grid { ClipToBounds = true, Children = { sun } });
-
-            // Its light on the water.
-            var glints = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 14, 180, 0) };
-            double[] widths = { 230, 190, 150, 120, 90, 64, 40 };
-            foreach (double w in widths)
-                glints.Children.Add(new Border
-                {
-                    Width = w,
-                    Height = 3,
-                    Margin = new Thickness(0, 0, (230 - w) / 2, 9),
-                    Background = Pal.B("#FF7A45"),
-                    Opacity = 0.35,
-                    HorizontalAlignment = HorizontalAlignment.Right
-                });
-            Grid.SetRow(glints, 1);
-            art.Children.Add(glints);
-
-            var horizon = new Border { Height = 1, Background = Pal.B("#FF9A5C"), Opacity = 0.5, VerticalAlignment = VerticalAlignment.Top };
-            Grid.SetRow(horizon, 1);
-            art.Children.Add(horizon);
-
-            var palms = new Canvas { IsHitTestVisible = false };
-            Grid.SetRowSpan(palms, 2);
-            AddPalm(palms, 1.75, 10, true);
-            art.Children.Add(palms);
-            return art;
-        }
-
-        private const string PalmData =
-            "F1 M -7,0 C -3,-80 9,-170 34,-250 L 43,-248 C 20,-170 9,-80 7,0 Z " +
-            "M 38,-250 C 80,-275 130,-262 168,-218 C 128,-248 84,-254 40,-243 Z " +
-            "M 38,-250 C -4,-276 -56,-266 -92,-222 C -52,-250 -6,-256 36,-243 Z " +
-            "M 38,-250 C 62,-300 104,-318 142,-306 C 100,-300 70,-284 42,-246 Z " +
-            "M 38,-250 C 16,-300 -24,-320 -62,-310 C -20,-302 10,-286 34,-246 Z " +
-            "M 38,-250 C 72,-240 106,-206 120,-158 C 98,-200 70,-228 38,-243 Z " +
-            "M 38,-250 C 4,-238 -28,-204 -42,-154 C -20,-198 6,-226 38,-243 Z";
-
-        private void AddPalm(Canvas canvas, double scale, double fromRight, bool mirror)
-        {
-            var palm = new Path { Data = Geometry.Parse(PalmData), Fill = Pal.B("#07040B") };
-            var t = new TransformGroup();
-            t.Children.Add(new ScaleTransform(mirror ? -scale : scale, scale));
-            palm.RenderTransform = t;
-            canvas.Loaded += delegate
-            {
-                Canvas.SetLeft(palm, canvas.ActualWidth - fromRight - 60 * scale);
-                Canvas.SetTop(palm, canvas.ActualHeight + 4);
-            };
-            canvas.Children.Add(palm);
-        }
-
-        // ---------------------------------------------------------------- play page
-
-        private UIElement BuildPlay()
-        {
-            var page = new Grid();
-            page.Children.Add(Sunset());
-
-            var shade = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(235, 9, 9, 12), 0));
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(110, 9, 9, 12), 0.36));
-            shade.GradientStops.Add(new GradientStop(Color.FromArgb(0, 9, 9, 12), 0.58));
-            page.Children.Add(new Border { Background = shade });
-            var floor = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
-            floor.GradientStops.Add(new GradientStop(Color.FromArgb(0, 9, 9, 12), 0.7));
-            floor.GradientStops.Add(new GradientStop(Color.FromArgb(240, 9, 9, 12), 1));
-            page.Children.Add(new Border { Background = floor });
-
-            var body = new Grid { Margin = new Thickness(56, 0, 56, 44) };
-            body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            var title = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 26) };
-            title.Children.Add(Slant(new TextBlock
-            {
-                Text = "LEONIDA",
-                FontFamily = Pal.Heavy,
-                FontStyle = FontStyles.Italic,
-                FontSize = 86,
-                Foreground = Pal.Text,
-                Margin = new Thickness(-4, 0, 0, -10)
-            }));
-            title.Children.Add(Slant(new TextBlock
-            {
-                Text = "AMD",
-                FontFamily = Pal.Heavy,
-                FontStyle = FontStyles.Italic,
-                FontSize = 30,
-                Foreground = Pal.Red,
-                Margin = new Thickness(2, 0, 0, 0)
-            }));
-            body.Children.Add(title);
-
-            var summary = new WrapPanel { Margin = new Thickness(0, 0, 0, 28) };
-            foreach (var pair in Summary())
-                summary.Children.Add(Chip(pair[0], pair[1]));
-            Grid.SetRow(summary, 1);
-            body.Children.Add(summary);
-
-            var actions = new StackPanel { Orientation = Orientation.Horizontal };
-            _playButton = PlayButton();
-            actions.Children.Add(_playButton);
-            var cache = TextButton("Build shader cache", delegate { Launch(true); });
-            cache.Margin = new Thickness(28, 0, 0, 0);
-            cache.VerticalAlignment = VerticalAlignment.Center;
-            cache.ToolTip = "One time, and after a driver update: builds every known shader so AMD's driver caches them, then closes by itself.";
-            actions.Children.Add(cache);
-            Grid.SetRow(actions, 2);
-            body.Children.Add(actions);
-
-            var statusRow = new StackPanel { Margin = new Thickness(2, 20, 0, 0) };
-            _status = new TextBlock { FontFamily = Pal.Semi, FontSize = 12.5 };
-            _logTail = new TextBlock { FontSize = 11.5, Foreground = Pal.Dim, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 3, 0, 0) };
-            statusRow.Children.Add(_status);
-            statusRow.Children.Add(_logTail);
-            Grid.SetRow(statusRow, 3);
-            body.Children.Add(statusRow);
-            page.Children.Add(body);
-
-            ShowStatus(_statusText, _statusBrush);
-            _logTail.Text = _logTailText;
-            RefreshPlayButton();
-            if (!GameFolderOk())
-                ShowStatus(File.Exists(_appExe) ? "Choose the game folder in Settings > Game" : "bin\\" + Brand.Exe + " is missing", Pal.Amber);
-            return page;
         }
 
         private List<string[]> Summary()
@@ -944,46 +785,15 @@ namespace GameLauncher
         }
 
         // The play button: a slanted block, like the logo's italic L.
-        private Border PlayButton()
-        {
-            _playLabel = new TextBlock
-            {
-                Text = "PLAY",
-                FontFamily = Pal.Heavy,
-                FontStyle = FontStyles.Italic,
-                FontSize = 24,
-                Foreground = Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                RenderTransform = new SkewTransform(2, 0),
-                RenderTransformOrigin = new Point(0.5, 0.5)
-            };
-            var b = new Border
-            {
-                Width = 250,
-                Height = 62,
-                Background = Pal.Red,
-                Cursor = Cursors.Hand,
-                Child = _playLabel,
-                RenderTransform = new SkewTransform(-12, 0),
-                RenderTransformOrigin = new Point(0.5, 0.5)
-            };
-            b.MouseEnter += delegate { if (b.IsEnabled) b.Background = Pal.RedHover; };
-            b.MouseLeave += delegate { if (b.IsEnabled) b.Background = Pal.Red; };
-            b.MouseLeftButtonDown += delegate { if (b.IsEnabled) b.Background = Pal.RedDown; };
-            b.MouseLeftButtonUp += delegate { if (b.IsEnabled) { b.Background = Pal.RedHover; Launch(false); } };
-            return b;
-        }
-
         private void RefreshPlayButton()
         {
             if (_playButton == null) return;
             bool running = _running != null;
             _playButton.IsEnabled = !running;
-            _playButton.Background = running ? Pal.Panel : Pal.Red;
+            _playButton.Background = running ? (Brush)Pal.Panel : SunsetBrush();
             _playButton.Cursor = running ? Cursors.Arrow : Cursors.Hand;
             _playLabel.Text = running ? (_buildingCache ? "BUILDING" : "RUNNING") : "PLAY";
-            _playLabel.Foreground = running ? Pal.Muted : Brushes.White;
+            _playLabel.Foreground = running ? Pal.Muted : Pal.B("#150F25");
         }
 
         private void ShowStatus(string text, Brush brush)
@@ -1029,7 +839,8 @@ namespace GameLauncher
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
                 case "performance": return new[] { "pipeline_mode", "preload_threads", "pipeline_wait", "stream_budget",
-                                                   "high_fps_detail", "lod_scale", "small_cull", "grass", "trees", "vehicle_bias", "vehicle_hd", "vehicle_tex", "particles" };
+                                                   "native_f16", "fast_permute", "shader_loop_exit", "shader_join_edges", "one_queue",
+                                                   "high_fps_detail", "lod_scale", "small_cull", "grass", "trees", "vehicle_bias", "vehicle_hd", "vehicle_tex", "particles" }.Concat(Opts.AtlasKeys).ToArray();
                 case "controls": return new[] { "controls", "prompts", "direct_mouse", "mouse_sens", "first_person", "kb_driving", "ds_triggers" };
                 default: return new[] { "fsr_dir", "dlss_dir", "neural_dir", "neural_dir_nvidia", "diag_log", "diag_frames", "cpu_profile", "overrides" };
             }
@@ -1045,6 +856,8 @@ namespace GameLauncher
                 case "high_fps_detail": return "World detail (less CPU work in busy scenes)";
                 case "upscaler": return "Upscaling and frame generation";
                 case "pipeline_mode": return "Shaders";
+                case "native_f16": return "Shader performance (1.3.10)";
+                case "shader_loop_exit": return "Atlas Package (Atlas, Mid-Layer, Loom)";
                 case "fsr_dir": return "Runtime folders";
                 case "diag_log": return "Diagnostics";
                 default: return null;
@@ -1053,7 +866,7 @@ namespace GameLauncher
 
         private UIElement BuildSettings()
         {
-            var page = new Grid { Background = Pal.Bg };
+            var page = new Grid();
             page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             page.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -1090,6 +903,7 @@ namespace GameLauncher
                     list.Children.Add(SettingRow(Opts.Get(key), false));
                 }
                 if (_settingsTab == "graphics") list.Children.Add(WarningsBlock());
+                if (_settingsTab == "advanced") list.Children.Add(AboutBlock());
                 if (_settingsTab == "game")
                 {
                     list.Children.Add(FolderCheck());
@@ -1105,7 +919,7 @@ namespace GameLauncher
             _helpText = new TextBlock { FontSize = 12.5, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0), MinHeight = 36 };
             help.Children.Add(_helpTitle);
             help.Children.Add(_helpText);
-            var helpBox = new Border { Background = Pal.Rail, BorderBrush = Pal.Line, BorderThickness = new Thickness(0, 1, 0, 0), Child = help };
+            var helpBox = new Border { CornerRadius=new CornerRadius(0,0,18,18), Background = Pal.B("#B3110D20"), BorderBrush = Pal.Line, BorderThickness = new Thickness(0, 1, 0, 0), Child = help };
             Grid.SetRow(helpBox, 3);
             page.Children.Add(helpBox);
             ShowHelp(null);
@@ -1454,6 +1268,7 @@ namespace GameLauncher
 
             var refreshBtn = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 32,
                 Padding = new Thickness(14, 0, 14, 0),
                 Background = Pal.Panel,
@@ -1470,6 +1285,7 @@ namespace GameLauncher
 
             list.Children.Add(new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = Pal.Panel,
                 BorderBrush = missingReq == 0 ? Pal.Line : Pal.Red,
                 BorderThickness = new Thickness(1),
@@ -1501,6 +1317,7 @@ namespace GameLauncher
             Brush badgeColor = d.Ok ? Pal.Green : (d.Required ? Pal.Red : (d.Recommended ? Pal.Amber : Pal.Muted));
             var badge = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 22,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1528,6 +1345,7 @@ namespace GameLauncher
 
             var act = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 32,
                 MinWidth = 96,
                 Padding = new Thickness(12, 0, 12, 0),
@@ -1546,6 +1364,7 @@ namespace GameLauncher
 
             var row = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Child = g,
                 Background = Brushes.Transparent,
                 MinHeight = 52,
@@ -1612,6 +1431,7 @@ namespace GameLauncher
 
             var row = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Child = g,
                 Background = Brushes.Transparent,
                 MinHeight = inlineHelp ? 58 : 46,
@@ -1641,6 +1461,7 @@ namespace GameLauncher
                 string label = DisplayChoiceLabel(o, choice);
                 var item = new Border
                 {
+                    CornerRadius = new CornerRadius(10),
                     Height = 32,
                     Background = Brushes.Transparent,
                     Cursor = Cursors.Hand,
@@ -1661,6 +1482,7 @@ namespace GameLauncher
             }
             popup.Child = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = Pal.Panel,
                 BorderBrush = Pal.Dim,
                 BorderThickness = new Thickness(1),
@@ -1674,12 +1496,13 @@ namespace GameLauncher
         private UIElement Selector(Opt o)
         {
             var g = new Grid { Height = 36, Background = Pal.Input, Cursor = Cursors.Hand, Focusable = true, FocusVisualStyle = null };
+            RoundClip(g,9);
             g.GotKeyboardFocus += delegate { g.Background = Pal.RowHover; };
             g.LostKeyboardFocus += delegate { g.Background = Pal.Input; };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
-            var frame = new Border { BorderBrush = Pal.Line, BorderThickness = new Thickness(1), IsHitTestVisible = false };
+            var frame = new Border { CornerRadius=new CornerRadius(9), BorderBrush = Pal.Line, BorderThickness = new Thickness(1), IsHitTestVisible = false };
             Grid.SetColumnSpan(frame, 3);
             g.Children.Add(frame);
 
@@ -1835,11 +1658,13 @@ namespace GameLauncher
             {
                 var pickExe = new Border
                 {
+                    CornerRadius = new CornerRadius(9),
+                    Margin = new Thickness(8, 0, 0, 0),
                     Height = 36,
                     Padding = new Thickness(12, 0, 12, 0),
                     Background = Pal.Red,
                     BorderBrush = Pal.Red,
-                    BorderThickness = new Thickness(0, 1, 1, 1),
+                    BorderThickness = new Thickness(1),
                     Cursor = Cursors.Hand,
                     Child = new TextBlock { Text = "Pick exe", FontFamily = Pal.Semi, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center }
                 };
@@ -1866,11 +1691,13 @@ namespace GameLauncher
 
             var browse = new Border
             {
+                CornerRadius = new CornerRadius(9),
+                Margin = new Thickness(8, 0, 0, 0),
                 Height = 36,
                 Padding = new Thickness(isGame ? 12 : 16, 0, isGame ? 12 : 16, 0),
                 Background = Pal.Panel,
                 BorderBrush = Pal.Line,
-                BorderThickness = new Thickness(0, 1, 1, 1),
+                BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
                 Child = new TextBlock { Text = isGame ? "Folder" : "Browse", FontFamily = Pal.Semi, VerticalAlignment = VerticalAlignment.Center }
             };
@@ -1923,7 +1750,8 @@ namespace GameLauncher
 
         private void OnChanged(string key)
         {
-            bool needRefresh = false;
+            bool needRefresh = _performanceChanged;
+            _performanceChanged = false;
             if (key == "allow_rt")
             {
                 if (Get("allow_rt") == "0")
@@ -2096,6 +1924,24 @@ namespace GameLauncher
                 foreach (var refresh in _setupRefreshers) refresh();
         }
 
+        // GPL-3.0 section 7(b): the attributions the included works ask to keep (CREDITS.md, NOTICE).
+        private UIElement AboutBlock()
+        {
+            var panel = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            panel.Children.Add(GroupHeading("About"));
+            panel.Children.Add(new TextBlock
+            {
+                Text = Brand.Name + " " + Brand.Version + " \u2014 GPL-3.0-or-later. Based on larp (VIctory), the Xbox Series compatibility layer.\n" +
+                       "Includes Atlas Package (Atlas, Mid-Layer, Loom) \u2014 GPL-3.0-or-later.\n" +
+                       "See CREDITS.md and NOTICE in the install folder for the full list.",
+                Foreground = Pal.Muted,
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(14, 0, 14, 0)
+            });
+            return panel;
+        }
+
         private UIElement WarningsBlock()
         {
             _warnings = new TextBlock { Foreground = Pal.Amber, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(14, 12, 14, 0) };
@@ -2208,6 +2054,16 @@ namespace GameLauncher
             new[] { "vehicle_hd", Opts.InGame },
             new[] { "particles", Opts.InGame }
         };
+
+        private static readonly string[][] NoScaling = Recommended.Select(pair =>
+            new[] { pair[0], pair[0] == "upscaler" || pair[0] == "frame_generation" ? "off" :
+                pair[0] == "no_frame_gen" ? "1" : pair[0] == "upscaler_mode" ? "native" : pair[1] }).ToArray();
+
+        private void ApplyNoScaling()
+        {
+            UpdateGameSettingsIni(RecommendedDetailGameIni);
+            ApplyPreset(NoScaling, RecommendedGameIni);
+        }
 
         private static readonly string[][] HighFps =
         {
@@ -2357,7 +2213,7 @@ namespace GameLauncher
         private bool IsPresetApplied(string[][] preset)
         {
             foreach (var pair in preset)
-                if (!string.Equals(Get(pair[0]), pair[1], StringComparison.OrdinalIgnoreCase)) return false;
+                if (!string.Equals(Get(pair[0]), pair[0]=="hor_plus" && Wide(Get("resolution")) ? "1" : pair[1], StringComparison.OrdinalIgnoreCase)) return false;
             return true;
         }
 
@@ -2402,7 +2258,8 @@ namespace GameLauncher
 
         private void ApplyPreset(string[][] preset, string[][] gameIni)
         {
-            foreach (var pair in preset) _s[pair[0]] = pair[1];
+            foreach (var pair in preset) _s[pair[0]] = pair[1]; AutoHor();
+            PerformanceRules.Resolve(_s, null);
             SaveSettings();
             if (gameIni != null) UpdateGameSettingsIni(gameIni);
             if (_page == "setup")
@@ -2623,6 +2480,7 @@ namespace GameLauncher
 
             var b = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 28,
                 Padding = new Thickness(10, 0, 8, 0),
                 Margin = new Thickness(0, 6, 8, 0),
@@ -2639,6 +2497,7 @@ namespace GameLauncher
         private UIElement PresetSwitcherBar()
         {
             bool recOn = IsRecommendedApplied();
+            bool nativeOn = IsPresetApplied(NoScaling);
             bool fpsOn = IsHighFpsApplied();
             bool tinkerOn = IsTinkerInGameApplied();
             var customNames = ListCustomPresets();
@@ -2662,7 +2521,7 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = activeCustom != null
+                Text = nativeOn ? "Full resolution with native AA. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
                     : (tinkerOn
                         ? "Tinker in-game active (all in-game F10 graphics & draw settings unlocked as Set in game, FPS cap Off, Compile all)."
@@ -2672,7 +2531,7 @@ namespace GameLauncher
                                 ? "Recommended AMD preset active (FSR Quality, Frame Gen 2x, Compile all)."
                                 : "Custom settings active. Pick a preset or save your current setup below."))),
                 FontSize = 11.5,
-                Foreground = activeCustom != null || tinkerOn || fpsOn || recOn ? Pal.Green : Pal.Muted,
+                Foreground = nativeOn || activeCustom != null || tinkerOn || fpsOn || recOn ? Pal.Green : Pal.Muted,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
             });
@@ -2680,6 +2539,9 @@ namespace GameLauncher
 
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             btns.Children.Add(PresetPill("Recommended AMD", recOn, delegate { ApplyRecommended(); }));
+            var nativeBtn = PresetPill("No FG / No upscaling", nativeOn, delegate { ApplyNoScaling(); });
+            nativeBtn.Margin = new Thickness(8, 0, 0, 0);
+            btns.Children.Add(nativeBtn);
             var fpsBtn = PresetPill("High FPS", fpsOn, delegate { ApplyHighFps(); });
             fpsBtn.Margin = new Thickness(8, 0, 0, 0);
             btns.Children.Add(fpsBtn);
@@ -2725,6 +2587,7 @@ namespace GameLauncher
 
             var saveBtn = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 30,
                 Padding = new Thickness(14, 0, 14, 0),
                 Background = Pal.Input,
@@ -2750,6 +2613,7 @@ namespace GameLauncher
 
             return new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = Pal.Panel,
                 BorderBrush = Pal.Line,
                 BorderThickness = new Thickness(1),
@@ -2963,6 +2827,7 @@ namespace GameLauncher
             {
                 var larpBtn = new Border
                 {
+                    CornerRadius = new CornerRadius(10),
                     Height = 32,
                     Padding = new Thickness(14, 0, 14, 0),
                     Margin = new Thickness(8, 0, 0, 0),
@@ -2980,6 +2845,7 @@ namespace GameLauncher
 
             var openBtn = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 32,
                 Padding = new Thickness(14, 0, 14, 0),
                 Margin = new Thickness(8, 0, 0, 0),
@@ -3000,6 +2866,7 @@ namespace GameLauncher
 
             return new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = Pal.Panel,
                 BorderBrush = Pal.Line,
                 BorderThickness = new Thickness(1),
@@ -3013,6 +2880,7 @@ namespace GameLauncher
         {
             var b = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 32,
                 Padding = new Thickness(14, 0, 14, 0),
                 Background = active ? Pal.Input : Pal.Red,
@@ -3086,6 +2954,7 @@ namespace GameLauncher
             };
             var btn = new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Height = 38,
                 MinWidth = 148,
                 Padding = new Thickness(16, 0, 16, 0),
@@ -3107,6 +2976,7 @@ namespace GameLauncher
 
             return new Border
             {
+                CornerRadius = new CornerRadius(10),
                 Background = Pal.Panel,
                 BorderBrush = applied ? Pal.Green : Pal.Line,
                 BorderThickness = new Thickness(1),
@@ -3158,7 +3028,7 @@ namespace GameLauncher
 
         private static readonly Step[] Steps =
         {
-            new Step { Title = "Welcome", Intro = "Pick your game folder and choose a preset below (Recommended AMD, High FPS, or Tinker in-game), then continue through Display, Graphics, Performance, and Controls to pick your resolution and finish setup.", Keys = new[] { "game_dir" } },
+            new Step { Title = "Welcome", Intro = "Choose your game folder and check your resolution. Recommended settings are ready on first launch. Choose Next for advanced setup.", Keys = new[] { "game_dir" } },
             new Step { Title = "Display", Intro = "How the game is shown on your screen.", Keys = new[] { "resolution", "display_mode", "fps", "vsync", "hor_plus", "hdr" } },
             new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
             new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads", "skip_intro" } },
@@ -3172,7 +3042,7 @@ namespace GameLauncher
             _folderCheck = null;
             _setupRefreshers.Clear();
             var page = new Grid();
-            page.Children.Add(Sunset());
+            
             page.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(200, 9, 9, 12)) });
 
             var step = Steps[_setupStep];
@@ -3191,6 +3061,7 @@ namespace GameLauncher
             for (int i = 0; i < Steps.Length; i++)
                 progress.Children.Add(new Border
                 {
+                    CornerRadius = new CornerRadius(10),
                     Width = 36,
                     Height = 3,
                     Margin = new Thickness(0, 0, 6, 0),
@@ -3218,7 +3089,9 @@ namespace GameLauncher
             if (step.Title == "Welcome")
             {
                 rows.Children.Add(FolderCheck());
+                rows.Children.Add(SettingRow(Opts.Get("resolution"), true));
                 rows.Children.Add(RecommendedCard());
+                rows.Children.Add(PresetCard("No FG / No upscaling", "Recommended settings at 100% render resolution with native AA. Frame generation disabled.", "Use native", IsPresetApplied(NoScaling), delegate { ApplyNoScaling(); }, new Thickness(14, 10, 10, 0)));
                 rows.Children.Add(HighFpsCard());
                 rows.Children.Add(TinkerInGameCard());
             }
@@ -3230,7 +3103,8 @@ namespace GameLauncher
                 rows.Children.Add(sum);
                 rows.Children.Add(SavefilesCard());
             }
-            var scroll = new ScrollViewer { Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            // Keep keyboard scrolling without drawing a focus rectangle around the entire step.
+            var scroll = new ScrollViewer { Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FocusVisualStyle = null };
             Grid.SetRow(scroll, 1);
             card.Children.Add(scroll);
 
@@ -3250,6 +3124,15 @@ namespace GameLauncher
                 useRec.Visibility = IsRecommendedApplied() ? Visibility.Collapsed : Visibility.Visible;
                 _setupRefreshers.Add(delegate { useRec.Visibility = IsRecommendedApplied() ? Visibility.Collapsed : Visibility.Visible; });
                 buttons.Children.Add(useRec);
+            }
+            if (_setupStep == 0)
+            {
+                var finish = SolidButton("Finish setup", delegate {
+                    if (!GameFolderOk()) { Message("Choose a valid game folder and check that bin/kestrel.exe is installed."); return; }
+                    Set("setup_done", "1"); Show("play");
+                });
+                finish.HorizontalAlignment = HorizontalAlignment.Left;
+                buttons.Children.Add(finish);
             }
             bool last = _setupStep == Steps.Length - 1;
             var next = SolidButton(last ? "Go to Play" : "Next", delegate
@@ -3287,7 +3170,7 @@ namespace GameLauncher
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            var b = new Border { MinWidth = 150, Height = 44, Padding = new Thickness(24, 0, 24, 0), Background = Pal.Red, Cursor = Cursors.Hand, Child = text };
+            var b = new Border { CornerRadius=new CornerRadius(12), MinWidth = 150, Height = 44, Padding = new Thickness(24, 0, 24, 0), Background = Pal.Red, Cursor = Cursors.Hand, Child = text };
             b.MouseEnter += delegate { b.Background = Pal.RedHover; };
             b.MouseLeave += delegate { b.Background = Pal.Red; };
             b.MouseLeftButtonUp += click;
@@ -3312,8 +3195,32 @@ namespace GameLauncher
             if (!string.IsNullOrWhiteSpace(value) && value != Opts.InGame) psi.EnvironmentVariables[variable] = value;
         }
 
+        private static void SeedAtlasTables(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            var assembly = typeof(Program).Assembly;
+            foreach (string resource in assembly.GetManifestResourceNames())
+            {
+                if (!resource.StartsWith("atlas-table.", StringComparison.Ordinal)) continue;
+                string path = System.IO.Path.Combine(dir, resource.Substring("atlas-table.".Length));
+                if (File.Exists(path)) continue;
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    using (var src = assembly.GetManifestResourceStream(resource))
+                    using (var dest = File.Create(temp)) src.CopyTo(dest);
+                    try { File.Move(temp, path); }
+                    catch (IOException) { if (!File.Exists(path)) throw; }
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
+            }
+        }
+
         private void Launch(bool preloadOnly)
         {
+            if (PerformanceRules.Resolve(_s, null)) SaveSettings();
+            if (_importing) { Message("Wait for the build import to finish."); return; }
+            if (_otherProcess != null) {Message("Close the imported game first.");return;}
             if (_running != null)
             {
                 Message("The game is already running.");
@@ -3367,6 +3274,7 @@ namespace GameLauncher
             env["LARP_CACHE_DIR"] = cacheDir;
             env["LARP_DATA_DIR"] = dataDir;
             env["KESTREL_VERSION"] = Brand.Version;
+
             env["LARP_DLSS_PATH"] = FolderOr("dlss_dir", "dlss");
             env["LARP_FSR_PATH"] = FolderOr("fsr_dir", "fsr");
             // The game has only the AMD runtime: with NVIDIA picked, neural rendering stays off.
@@ -3385,14 +3293,34 @@ namespace GameLauncher
             if (Get("pipeline_wait") == "1") env["LARP_PIPELINE_WAIT_MS"] = "8";
             if (Get("hdr") == "1") env["LARP_HDR"] = "1";
             if (Get("vsync") == "1") env["LARP_VSYNC"] = "1";
-            if (Get("hor_plus") != "1") env["LARP_HOR_PLUS"] = "0";
+            env["LARP_HOR_PLUS"] = Get("hor_plus") == "1" ? "1" : "0";
+            // Atlas Package shader options: "auto" leaves the engine's default (on for AMD cards).
+            string nativeHalf = Get("native_f16");
+            if (nativeHalf != "auto") env["LARP_NATIVE_F16"] = nativeHalf == "on" ? "1" : "0";
+            env["LARP_FAST_PERMUTE"] = Get("fast_permute");
+            string loopExit = Get("shader_loop_exit");
+            if (loopExit == "on" || loopExit == "off") env["LARP_LOOP_EXIT"] = loopExit == "on" ? "1" : "0";
+            string joinEdges = Get("shader_join_edges");
+            if (joinEdges == "on" || joinEdges == "off") env["LARP_JOIN_EDGES"] = joinEdges == "on" ? "1" : "0";
+            if (Get("one_queue") == "1") env["LARP_ONE_QUEUE"] = "1";
+            foreach (string key in Opts.AtlasKeys)
+            {
+                string variable = "LARP_" + key.ToUpperInvariant();
+                if (Get(key) == "auto") env.Remove(variable);
+                else env[variable] = Get(key);
+            }
+            if (Get("chunks") == "1" || Get("midlayer_budget") == "1" || Get("tex_links") == "1" || Get("tex_atlas") == "1")
+            {
+                try { SeedAtlasTables(System.IO.Path.Combine(cacheDir, "pipelines")); }
+                catch (Exception ex) { ShowStatus("Cannot prepare Atlas tables: " + ex.Message, Pal.Red); return; }
+            }
 
             SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
-            string upMode = Get("upscaler_mode");
+            string upMode = Get("upscaler") == "off" ? "native" : Get("upscaler_mode");
             if (!string.IsNullOrEmpty(upMode) && upMode != Opts.InGame)
                 env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(upMode);
             SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
-            if (Get("no_frame_gen") == "1")
+            if (Get("no_frame_gen") == "1" || Get("upscaler") == "off")
             {
                 env["LARP_NO_FRAME_GEN"] = "1";
                 env["LARP_FRAME_GENERATION"] = "off";
@@ -3474,6 +3402,10 @@ namespace GameLauncher
                 if (k.Length > 0) env[k] = part.Substring(eq + 1).Trim();
             }
 
+            env["LARP_CACHE_DIR"] = cacheDir;
+            env["LARP_DATA_DIR"] = dataDir;
+            preNote += "Build: " + ("Kestrel " + Brand.Version) + Environment.NewLine;
+            preNote += PerformanceRules.Prepare(env, preloadOnly);
             try
             {
                 File.WriteAllText(_logFile,
@@ -3490,7 +3422,7 @@ namespace GameLauncher
                     try { code = proc.ExitCode; } catch { }
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        _running = null;
+                        if(_loading!=null)_loading.Close(); _running = null; UpdatePlayback();
                         bool wasBuilding = _buildingCache;
                         _buildingCache = false;
                         ShowStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
@@ -3500,7 +3432,7 @@ namespace GameLauncher
                 proc.Start();
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
-                _running = proc;
+                _running = proc; UpdatePlayback(); if(!preloadOnly)StartArtwork(proc);
                 _buildingCache = preloadOnly;
                 WatchAmdCache(proc, lockedBefore);
                 ShowStatus(preloadOnly ? "Building the shader cache: it closes by itself when done" : "Running", Pal.Text);
@@ -3541,7 +3473,7 @@ namespace GameLauncher
                 string plain = System.Text.RegularExpressions.Regex.Replace(trimmed, @"\x1b\[[0-9;]*m", "");
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    _logTailText = plain;
+                    if(_loading!=null)_loading.Observe(plain); _logTailText = plain;
                     if (_logTail != null) _logTail.Text = plain;
                     if (left != null) ShowStatus("Building the shader cache: " + left + " left (closes by itself when done)", Pal.Text);
                 }));
@@ -3982,6 +3914,7 @@ namespace GameLauncher
                 body.AppendLine("### Launcher and build");
                 body.AppendLine("Launcher version: " + _localVersion);
                 body.AppendLine("Launcher build: " + BuildBadge());
+                body.AppendLine("Active runtime: " + ("Kestrel " + Brand.Version));
                 string engineBuild = "Not available";
                 try
                 {
@@ -4171,22 +4104,15 @@ namespace GameLauncher
                         if (tagMatch.Success) tag = tagMatch.Groups[1].Value;
 
                         var urlMatches = Regex.Matches(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
-                        string fallbackExe = null;
                         foreach (Match m in urlMatches)
                         {
                             string candidate = m.Groups[1].Value.Replace("\\/", "/");
-                            if (candidate.EndsWith("/" + Brand.AssetName, StringComparison.OrdinalIgnoreCase) ||
-                                candidate.EndsWith(Brand.AssetName, StringComparison.OrdinalIgnoreCase))
+                            if (candidate == "https://github.com/" + Brand.Repo + "/releases/download/" + tag + "/" + Brand.AssetName)
                             {
                                 url = candidate;
                                 break;
                             }
-                            if (fallbackExe == null && candidate.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                            {
-                                fallbackExe = candidate;
-                            }
                         }
-                        if (string.IsNullOrEmpty(url)) url = fallbackExe;
                     }
                 }
                 catch (Exception ex)
@@ -4197,6 +4123,13 @@ namespace GameLauncher
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     _updateChecking = false;
+                    if (!string.IsNullOrEmpty(tag) && string.IsNullOrEmpty(url) && string.IsNullOrEmpty(err))
+                    {
+                        _latestTag = null;
+                        _latestUrl = null;
+                        SetUpdateUi(IsNewerVersion(tag, _localVersion) ? "Installer pending · Retry" : "No newer installer", Pal.Muted, Pal.Ui);
+                        return;
+                    }
                     if (!string.IsNullOrEmpty(err) || string.IsNullOrEmpty(tag) || string.IsNullOrEmpty(url))
                     {
                         if (manual)
@@ -4365,3 +4298,4 @@ namespace GameLauncher
         }
     }
 }
+

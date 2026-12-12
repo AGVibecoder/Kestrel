@@ -162,6 +162,13 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 pub(crate) fn landed(at: usize) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
     let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
+    // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52: answers by kind.
+    OCCL_SUMMARY[match value {
+        0 => 0,
+        OLD => 2,
+        _ => 1,
+    }]
+    .fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     {
         // SAFETY: the answer's pending word follows it.
@@ -178,6 +185,27 @@ pub(crate) fn landed(at: usize) -> u64 {
         count(C_BANDS + band, 1);
     }
     value
+}
+
+/// Atlas Package v2.2 (GPL-3.0-or-later), Loom C52: the occlusion answers
+/// landed since the last report, `[0 (occluded), visible, the old answer]`.
+static OCCL_SUMMARY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Says [`OCCL_SUMMARY`] per frame (`frames` since the last report), at INFO.
+pub(crate) fn occlusion_summary(frames: f64) {
+    let c = OCCL_SUMMARY.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    let total = c[0] + c[1] + c[2];
+    if total == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    tracing::info!(
+        "occlusion answers per frame (Loom C52): {:.1} ({:.1} occluded, {:.1} visible, {:.1} the old answer)",
+        total as f64 / f,
+        c[0] as f64 / f,
+        c[1] as f64 / f,
+        c[2] as f64 / f,
+    );
 }
 
 /// Host queries a chunk of a list's slots holds.

@@ -24,6 +24,8 @@ mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
+/// `LARP_DRAIN_COUNT=1`: barrier counters (Atlas Package v2.2 (GPL-3.0-or-later), Loom C15).
+mod drains;
 mod byteviews;
 mod pix;
 mod made;
@@ -107,6 +109,11 @@ pub mod object;
 pub mod overlay;
 mod output_mode;
 pub mod pipeline;
+/// Where the player is, for the parts that work by place (Atlas Package v2.2, GPL-3.0-or-later).
+mod place;
+mod texplaces;
+mod texatlas;
+mod texlinks;
 mod primitive;
 pub mod query;
 pub mod queue;

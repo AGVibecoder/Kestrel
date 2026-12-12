@@ -335,9 +335,9 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
+const BACKGROUND: [u8; 3] = [19, 13, 33];
 const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
+const TITLE_BAND: [u8; 3] = [52, 27, 55];
 const SELECTED_BAND: [u8; 3] = [36, 54, 86];
 const RULE: [u8; 3] = [46, 54, 70];
 const MARK: [u8; 3] = [238, 241, 246];
@@ -347,7 +347,7 @@ fn tone(tone: Tone) -> [u8; 3] {
         Tone::Heading => [238, 241, 246],
         Tone::Text => [214, 220, 230],
         Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
+        Tone::Value => [86, 242, 222],
         Tone::Fixed => [228, 182, 100],
         Tone::Now => [132, 204, 148],
         Tone::Later => [212, 170, 112],
@@ -397,6 +397,39 @@ pub(crate) struct Picture {
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
+}
+
+/// The same premultiplied K-star artwork as the launcher. Only drawn on panel refresh.
+pub fn mark(x: u32, y: u32, size: u32, under: [u8; 3]) -> [u8; 3] {
+    if size == 0 { return under; }
+    let image = include_bytes!("overlay/mark.bgra");
+    let i = (((y * 64 / size).min(63) * 64 + (x * 64 / size).min(63)) * 4) as usize;
+    std::array::from_fn(|c| image[i+2-c].saturating_add(((u16::from(under[c]) * u16::from(255-image[i+3])) / 255) as u8))
+}
+
+pub fn spectrum(x: u32, width: u32) -> [u8; 3] {
+    let stops: [[u8;3];4] = [[255,178,84],[255,72,148],[166,87,255],[67,236,255]];
+    let at = x as f32 * 3.0 / width.max(1) as f32;
+    let a = (at as usize).min(2);
+    std::array::from_fn(|c| (stops[a][c] as f32 * (1.0-at.fract()) + stops[a+1][c] as f32 * at.fract()) as u8)
+}
+
+/// Antialias the four corners once when a panel is rasterized.
+pub fn round_panel(pixels: &mut [[u8; 4]], w: u32, h: u32, radius: u32) {
+    let r = radius.min(w / 2).min(h / 2);
+    for y in 0..r {
+        for x in 0..r {
+            let dx = (r - x) as f32 - 0.5;
+            let dy = (r - y) as f32 - 0.5;
+            let coverage = (r as f32 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+            for row in [y, h - 1 - y] {
+                for col in [x, w - 1 - x] {
+                    let p = &mut pixels[(row * w + col) as usize];
+                    p[3] = (f32::from(p[3]) * coverage).round() as u8;
+                }
+            }
+        }
+    }
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -563,12 +596,25 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             col += cw;
         }
     }
-    Picture {
-        width,
-        height,
-        pixels,
-        rgba: None,
+    let mut rgba = None;
+    if panel.rows.first().is_some_and(|row| row.spans.first().is_some_and(|s| s.text.starts_with("KESTREL"))) {
+        for x in 0..width {
+            for y in 0..px(4).min(height) {
+                pixels[(y*width+x) as usize] = spectrum(x,width);
+            }
+        }
+        let size=px(26);
+        for y in 0..size {
+            for x in 0..size {
+                let i=((y+px(6))*width+x+px(10)) as usize;
+                if let Some(pixel)=pixels.get_mut(i) { *pixel=mark(x,y,size,*pixel); }
+            }
+        }
+        let mut layer: Vec<_> = pixels.iter().map(|&[r,g,b]| [r,g,b,255]).collect();
+        round_panel(&mut layer, width, height, px(14));
+        rgba = Some(layer);
     }
+    Picture { width, height, pixels, rgba }
 }
 
 /// How a back buffer's texel is laid out.
@@ -679,7 +725,7 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), (output.1/40).max(1)))
         }
     }
 }
@@ -1016,8 +1062,11 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
+        // The F1 menu uses the same corner. Restore the selected HUD when it closes.
+        let menu = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
+            .filter(|&&place| !(menu && place == Place::Corner))
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
@@ -1078,7 +1127,7 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
                 return blended(host, list, back, format, width, height, d);
             }
@@ -1113,6 +1162,7 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
+            Place::Middle if d.inset > 0 => (d.inset.min(width-f.Width),d.inset.min(height-f.Height)),
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
@@ -1151,7 +1201,7 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = if d.inset>0 { (d.inset.min(width-f.Width),d.inset.min(height-f.Height)) } else { ((width-f.Width)/2,(height-f.Height)/2) };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }

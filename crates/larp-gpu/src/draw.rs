@@ -467,6 +467,170 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C48 (`LARP_HOST_IA_CACHE`):
+    /// the vertex and index buffer views set on host list `host_ia_list`
+    /// ([`HostList::id`]; 0: none known), so identical sets are skipped.
+    host_ia_list: u64,
+    host_vb: [D3D12_VERTEX_BUFFER_VIEW; 32],
+    host_vb_count: usize,
+    host_ib: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C51D
+    /// (`LARP_FIXED_STATE_CACHE`): which of the viewports, scissors, blend
+    /// factor, stencil reference and depth bounds (bits 0..4) host list
+    /// `host_ff_list` has as this state keeps them.
+    host_ff_list: u64,
+    host_ff_mask: u8,
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C61 (`LARP_ENTRY_CACHE`):
+    /// descriptor-table entries resolved in the current
+    /// `(list, live serial, heap, moved)` context, by record and kind.
+    entry_cache: EntryCache,
+}
+
+/// Atlas Package v2.2 (GPL-3.0-or-later), Loom C61: 2-way set-associative
+/// descriptor-table entry cache (256 sets x 2 = 512 slots).
+const ENTRY_CACHE_SETS: usize = 256;
+const ENTRY_CACHE_SLOTS: usize = ENTRY_CACHE_SETS * 2;
+/// `[total, carried, c61_hits, bytes_word, list_entry]` since the last report.
+static ENTRY_CACHE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[derive(Clone, Copy, Default)]
+struct EntryCacheSlot {
+    record: [u64; 4],
+    epoch: u32,
+    word: u32,
+    buffers: u64,
+    textures: u64,
+    objects: u64,
+    kind: u8,
+    own: u8,
+    lasts: u8,
+    flags: u8,
+}
+
+#[derive(Default)]
+struct EntryCache {
+    list_id: u64,
+    live_serial: u64,
+    heap_key: usize,
+    moved: u64,
+    epoch: u32,
+    next_way: u8,
+    slots: Option<Box<[EntryCacheSlot; ENTRY_CACHE_SLOTS]>>,
+}
+
+impl EntryCache {
+    #[inline]
+    fn hash_set(record: [u64; 4], kind: u8) -> usize {
+        let mut h = record[0]
+            ^ record[1].rotate_left(13)
+            ^ record[2].rotate_left(29)
+            ^ record[3].rotate_left(47)
+            ^ u64::from(kind).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        (h as usize) & (ENTRY_CACHE_SETS - 1)
+    }
+
+    /// Every slot dropped (O(1): a new epoch).
+    #[inline]
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            if let Some(slots) = self.slots.as_mut() {
+                for s in slots.iter_mut() {
+                    s.epoch = 0;
+                }
+            }
+        }
+        self.list_id = 0;
+    }
+
+    /// Dropped unless the context is the one the slots were filled in.
+    #[inline]
+    fn sync(&mut self, list_id: u64, live_serial: u64, heap_key: usize, moved: u64) {
+        if self.epoch == 0
+            || self.list_id != list_id
+            || self.live_serial != live_serial
+            || self.heap_key != heap_key
+            || self.moved != moved
+        {
+            self.invalidate();
+            self.list_id = list_id;
+            self.live_serial = live_serial;
+            self.heap_key = heap_key;
+            self.moved = moved;
+        }
+    }
+
+    /// The entry found for `record` of `kind`, and whether its word names
+    /// bytes by their place. With `read`, an entry whose work is owed (or
+    /// whose counts moved) is not found: the walk does its work again.
+    #[inline]
+    fn lookup(&self, record: [u64; 4], kind: u8, now: Counts, read: bool) -> Option<(Entry, bool)> {
+        let slots = self.slots.as_deref()?;
+        let base = Self::hash_set(record, kind) * 2;
+        for w in 0..2 {
+            let s = &slots[base + w];
+            if s.epoch == self.epoch && s.kind == kind && s.record == record {
+                let lasts = match s.lasts {
+                    1 => Lasts::Opening,
+                    2 => Lasts::List,
+                    _ => Lasts::Counts,
+                };
+                let was_owed = (s.flags & 2) != 0;
+                let still_ready = match lasts {
+                    Lasts::List => !was_owed,
+                    Lasts::Counts => !was_owed && (s.buffers, s.textures) == (now.buffers, now.textures),
+                    Lasts::Opening => !was_owed && s.objects == now.objects,
+                };
+                if !still_ready && read {
+                    return None;
+                }
+                let own = match s.own {
+                    1 => Own::View,
+                    2 => Own::Refused,
+                    3 => Own::Place,
+                    _ => Own::None,
+                };
+                let was_bytes = (s.flags & 1) != 0;
+                return Some((Entry { word: s.word, owed: !still_ready, lasts, own }, was_bytes));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, record: [u64; 4], kind: u8, entry: &Entry, was_bytes: bool, now: Counts) {
+        let slots = self.slots.get_or_insert_with(|| Box::new([EntryCacheSlot::default(); ENTRY_CACHE_SLOTS]));
+        let base = Self::hash_set(record, kind) * 2;
+        let epoch = self.epoch;
+        let way = if slots[base].epoch == epoch && slots[base].kind == kind && slots[base].record == record {
+            0
+        } else if slots[base + 1].epoch == epoch && slots[base + 1].kind == kind && slots[base + 1].record == record {
+            1
+        } else if slots[base].epoch != epoch {
+            0
+        } else if slots[base + 1].epoch != epoch {
+            1
+        } else {
+            self.next_way ^= 1;
+            self.next_way as usize
+        };
+        slots[base + way] = EntryCacheSlot {
+            record,
+            epoch,
+            word: entry.word,
+            buffers: now.buffers,
+            textures: now.textures,
+            objects: now.objects,
+            kind,
+            own: entry.own as u8,
+            lasts: entry.lasts as u8,
+            flags: u8::from(was_bytes) | (u8::from(entry.owed) << 1),
+        };
+    }
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -805,6 +969,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.host_ia_forget();
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -1963,21 +2128,34 @@ impl Sent {
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
+        let same_shape = had.kind == Arg::Constants as u8 && had.words.len() == values.len();
+        if same_shape && had.words == values {
             add(N::RootConstantsSame, 1);
             return;
         }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C59B
+        // (`LARP_DELTA_ROOT_CONSTANTS`): where only a sub-range of the block
+        // changed, only `values[first..=last]` is pushed, at offset `first`.
+        let (first, count) = if same_shape && !values.is_empty() && crate::perf_flags::delta_root_constants() {
+            let first = had.words.iter().zip(values).position(|(a, b)| a != b).unwrap_or(0);
+            let last = had.words.iter().zip(values).rposition(|(a, b)| a != b).unwrap_or(values.len() - 1);
+            had.words[first..=last].copy_from_slice(&values[first..=last]);
+            (first, (last - first + 1) as u32)
+        } else {
+            had.kind = Arg::Constants as u8;
+            had.words.clear();
+            had.words.extend_from_slice(values);
+            (0, values.len() as u32)
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let l = &list.list;
+        // SAFETY: the caller's; `first..first + count` lies within `values`.
         unsafe {
+            let ptr = values.as_ptr().add(first).cast();
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count, ptr, first as u32);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count, ptr, first as u32);
             }
         }
     }
@@ -2069,6 +2247,13 @@ impl State {
             input_copies,
             kept_list_id,
             kept_psos,
+            host_ia_list,
+            host_vb: _,
+            host_vb_count,
+            host_ib,
+            host_ff_list,
+            host_ff_mask,
+            entry_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2131,6 +2316,23 @@ impl State {
         input_copies.clear();
         *kept_list_id = 0;
         *kept_psos = [0; 32];
+        *host_ia_list = 0;
+        *host_vb_count = 0;
+        *host_ib = None;
+        *host_ff_list = 0;
+        *host_ff_mask = 0;
+        entry_cache.invalidate();
+    }
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C48/C51D: the host list
+    /// may have other input buffers and fixed-function state than this state
+    /// last set (set by another, or a new list): the next sets are made.
+    fn host_ia_forget(&mut self) {
+        self.host_ia_list = 0;
+        self.host_vb_count = 0;
+        self.host_ib = None;
+        self.host_ff_list = 0;
+        self.host_ff_mask = 0;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2501,30 +2703,106 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        const BIT: u8 = 1 << 0;
+        if crate::perf_flags::fixed_state_cache() {
+            self.ff_sync(list);
+            if self.host_ff_mask & BIT != 0
+                && self.viewports.len() == viewports.len()
+                && self.viewports.iter().zip(viewports).all(|(a, b)| {
+                    a.TopLeftX.to_bits() == b.TopLeftX.to_bits()
+                        && a.TopLeftY.to_bits() == b.TopLeftY.to_bits()
+                        && a.Width.to_bits() == b.Width.to_bits()
+                        && a.Height.to_bits() == b.Height.to_bits()
+                        && a.MinDepth.to_bits() == b.MinDepth.to_bits()
+                        && a.MaxDepth.to_bits() == b.MaxDepth.to_bits()
+                })
+            {
+                return;
+            }
+            self.host_ff_mask |= BIT;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        const BIT: u8 = 1 << 1;
+        if crate::perf_flags::fixed_state_cache() {
+            self.ff_sync(list);
+            if self.host_ff_mask & BIT != 0 && self.scissors.as_slice() == rects {
+                return;
+            }
+            self.host_ff_mask |= BIT;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        const BIT: u8 = 1 << 2;
+        if crate::perf_flags::fixed_state_cache() {
+            self.ff_sync(list);
+            if self.host_ff_mask & BIT != 0 && self.blend.map(|f| f.map(f32::to_bits)) == factor.map(|f| f.map(f32::to_bits))
+            {
+                return;
+            }
+            self.host_ff_mask |= BIT;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        const BIT: u8 = 1 << 3;
+        if crate::perf_flags::fixed_state_cache() {
+            self.ff_sync(list);
+            if self.host_ff_mask & BIT != 0 && self.stencil == Some(reference) {
+                return;
+            }
+            self.host_ff_mask |= BIT;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        const BIT: u8 = 1 << 4;
+        if crate::perf_flags::fixed_state_cache() {
+            self.ff_sync(list);
+            if self.host_ff_mask & BIT != 0
+                && self.depth_bounds.map(|[a, b]| [a.to_bits(), b.to_bits()]) == Some([min.to_bits(), max.to_bits()])
+            {
+                return;
+            }
+            self.host_ff_mask |= BIT;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
+    }
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C48: the input buffer
+    /// cache is of host list `list` (another list: nothing known).
+    #[inline]
+    fn host_ia_sync(&mut self, list: &HostList) {
+        let id = list.id();
+        if self.host_ia_list != id {
+            self.host_ia_list = id;
+            self.host_vb_count = 0;
+            self.host_ib = None;
+        }
+    }
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C51D: the fixed-function
+    /// state cache is of host list `list` (another list: nothing known).
+    #[inline]
+    fn ff_sync(&mut self, list: &HostList) {
+        let id = list.id();
+        if self.host_ff_list != id {
+            self.host_ff_list = id;
+            self.host_ff_mask = 0;
+        }
     }
 
     /// Work of the layer's recorded on the host list set its own compute root signature and
@@ -2568,6 +2846,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.host_ia_forget();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2830,10 +3109,27 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+            if count > 0 {
+                // Atlas Package v2.2 (GPL-3.0-or-later), Loom C48
+                // (`LARP_HOST_IA_CACHE`): views the host list has already
+                // are not set again.
+                let cache = crate::perf_flags::host_ia_cache();
+                let same = cache && {
+                    self.host_ia_sync(list);
+                    self.host_vb_count == count
+                        && self.host_vb[..count].iter().zip(&views[..count]).all(|(a, b)| {
+                            a.BufferLocation == b.BufferLocation
+                                && a.SizeInBytes == b.SizeInBytes
+                                && a.StrideInBytes == b.StrideInBytes
+                        })
+                };
+                if !same {
+                    // SAFETY: an open list; the views name live host buffers.
+                    unsafe { l.IASetVertexBuffers(0, Some(&views[..count])) };
+                    if cache {
+                        self.host_vb[..count].copy_from_slice(&views[..count]);
+                        self.host_vb_count = count;
+                    }
                 }
             }
             if whole {
@@ -2853,8 +3149,23 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            // Atlas Package v2.2 (GPL-3.0-or-later), Loom C48 (`LARP_HOST_IA_CACHE`).
+            let cache = crate::perf_flags::host_ia_cache();
+            let same = cache && {
+                self.host_ia_sync(list);
+                self.host_ib.is_some_and(|cur| {
+                    cur.BufferLocation == view.BufferLocation
+                        && cur.SizeInBytes == view.SizeInBytes
+                        && cur.Format == view.Format
+                })
+            };
+            if !same {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+                if cache {
+                    self.host_ib = Some(view);
+                }
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -2932,6 +3243,13 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // What `crate::barriers` held back (Atlas Package v2.2, Loom C34/C41/C56): a
+        // dispatch keeps the deferred graphics sync, a draw records it.
+        if compute {
+            crate::barriers::flush_for_dispatch(list);
+        } else {
+            crate::barriers::flush(list);
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3885,6 +4203,11 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52 (`LARP_EMPTY_WORK_SKIP`).
+        if (x == 0 || y == 0 || z == 0) && crate::perf_flags::empty_work_skip() {
+            EMPTY_WORK[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4744,6 +5067,11 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52 (`LARP_EMPTY_WORK_SKIP`).
+        if x == 0 && crate::perf_flags::empty_work_skip() {
+            EMPTY_WORK[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -5357,11 +5685,20 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            // Atlas Package v2.2 (GPL-3.0-or-later), Loom C61 (`LARP_ENTRY_CACHE`):
+            // entries resolved before in this list, live serial, heap and
+            // staged-slot moves are taken from the cache by their record.
+            let entry_cache_on = crate::perf_flags::entry_cache();
+            if entry_cache_on {
+                self.entry_cache.sync(list.id(), self.live.serial(), heap_key, now.moved);
+            }
+            let mut stats = [0u64; 5];
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
             for i in 0..built.entries.len() {
+                stats[0] += 1;
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
@@ -5392,6 +5729,7 @@ impl State {
                             built.bytes.push(k);
                         }
                         carried += 1;
+                        stats[1] += 1;
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -5400,15 +5738,37 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                // (Loom C61) The entry's kind bits, with its record the cache's key.
+                let kind_bits = ((e >> tablefill::CLASS_SHIFT) & 3) as u8;
+                if entry_cache_on
+                    && let Some(rec) = record
+                    && let Some((entry, cached_bytes)) = self.entry_cache.lookup(rec, kind_bits, now, reads.has(k))
+                {
+                    stats[2] += 1;
+                    if cached_bytes {
+                        built.bytes.push(k);
+                    }
+                    if from_before && !entry.owed {
+                        built.found[k as usize / 64] |= 1 << (k % 64);
+                    }
+                    changed |= entry.word != built.words[k as usize];
+                    built.words[k as usize] = entry.word;
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records[i] = record;
+                    built.entries[i] = walked(e, &entry);
+                    continue;
+                }
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                let mut resolved_bytes = false;
                 let entry = if fast_draw {
                     let t_slot = title(k);
                     let staged = t_slot.and_then(|_| crate::descriptor::staged_record(handle(k)));
                     match staged.as_ref().and_then(|r| bytes_word_from(list, host, r)) {
                         Some(word) => {
                             built.bytes.push(k);
+                            resolved_bytes = true;
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
                         None => self.list_entry_with_record(
@@ -5428,6 +5788,7 @@ impl State {
                     match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
                         Some(word) => {
                             built.bytes.push(k);
+                            resolved_bytes = true;
                             Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                         }
                         None => {
@@ -5435,11 +5796,28 @@ impl State {
                         }
                     }
                 };
+                stats[if resolved_bytes { 3 } else { 4 }] += 1;
+                // (Loom C61) Staged views and null slots, bytes' places and
+                // constants read in place are kept: words that do not name a
+                // single slot of the list's own.
+                if entry_cache_on
+                    && let Some(rec) = record
+                    && (entry.own == Own::None
+                        || (entry.own == Own::Place
+                            && (resolved_bytes || entry.word & larp_shader::emit::CONSTANTS_IN_HEAP != 0)))
+                {
+                    self.entry_cache.insert(rec, kind_bits, &entry, resolved_bytes, now);
+                }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+            }
+            if stats[0] != 0 {
+                for (n, s) in ENTRY_CACHE_STATS.iter().zip(stats) {
+                    n.fetch_add(s, Ordering::Relaxed);
+                }
             }
             built.owe();
             if changed {
@@ -6229,6 +6607,8 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
+        // (its copies and barriers come after what `crate::barriers` held back)
+        crate::barriers::flush(list);
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
@@ -6240,6 +6620,11 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52 (`LARP_EMPTY_WORK_SKIP`).
+        if (vertices == 0 || instances == 0) && crate::perf_flags::empty_work_skip() {
+            EMPTY_WORK[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -6256,6 +6641,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.host_ia_list = 0;
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -6472,6 +6858,11 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52 (`LARP_EMPTY_WORK_SKIP`).
+        if (indices == 0 || instances == 0) && crate::perf_flags::empty_work_skip() {
+            EMPTY_WORK[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.masked_out() {
             return;
         }
@@ -6536,6 +6927,15 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52 (`LARP_EMPTY_WORK_SKIP`):
+        // no record to run (done), and the indirect calls counted.
+        if crate::perf_flags::empty_work_skip() {
+            if max == 0 {
+                EMPTY_WORK[3].fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            EMPTY_WORK[if count.is_some() { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -6624,11 +7024,17 @@ impl State {
         } else {
             None
         };
+        #[cfg(feature = "diagnostics")]
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        // (Atlas Package v2.2 (GPL-3.0-or-later), Loom C53 `LARP_SMART_SPLIT`: how many parts at
+        // the output size; none where the record cannot pass the limit there)
+        let split_n = based
+            .and(p.stages.first())
+            .and_then(|stage| crate::indirect::split_parts(stage.shader.hash.as_str()));
         let parts = based
-            .filter(|_| exempt.is_none())
+            .zip(split_n)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -6717,8 +7123,8 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+            if let Some((((param, dword), n_parts), signature)) = &parts {
+                for part in 0..*n_parts {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -7415,5 +7821,88 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// Atlas Package v2.2 (GPL-3.0-or-later), Loom C52: zero-count calls
+/// skipped since the last report, and the indirect calls by whether they
+/// have a count buffer: `[dispatch, mesh, draw, indirect, indirect with a
+/// count, indirect without]`.
+static EMPTY_WORK: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Atlas Package v2.2 (GPL-3.0-or-later), Loom C52-C63: the line of the
+/// Loom recording and upload counters per frame (`frames` since the last
+/// report), said with the frame line; and the upload pool's idle trim.
+pub(crate) fn loom_report(frames: f64) {
+    crate::host::trim_upload_pool_idle();
+    let c = EMPTY_WORK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    let ec = ENTRY_CACHE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    let up = crate::host::take_upload_pool_stats();
+    let wb = crate::host::take_wddm_batch_saved();
+    let dc = crate::heapfeed::take_dma_coalesced();
+    if c.iter().all(|&x| x == 0) && ec.iter().all(|&x| x == 0) && up[..4].iter().all(|&x| x == 0) && wb == 0 && dc == 0 {
+        return;
+    }
+    let f = frames.max(1.0);
+    let n = |x: u64| x as f64 / f;
+    tracing::info!(
+        "loom per frame: skipped zero dispatch {:.1}, zero mesh {:.1}, zero draw {:.1}, zero indirect {:.1}; indirect \
+         calls with a count buffer {:.1}, without {:.1}; entry_cache: entries {:.0}, carried {:.0}, c61_hits {:.0}, \
+         bytes {:.0}, list_entry {:.0}; upload_pool: hits {:.1}, misses {:.1}, returns {:.1}, trimmed {}, pooled {:.0} MB; \
+         wddm_batched {:.1}; heap copies coalesced {:.1}",
+        n(c[0]),
+        n(c[1]),
+        n(c[2]),
+        n(c[3]),
+        n(c[4]),
+        n(c[5]),
+        n(ec[0]),
+        n(ec[1]),
+        n(ec[2]),
+        n(ec[3]),
+        n(ec[4]),
+        n(up[0]),
+        n(up[1]),
+        n(up[2]),
+        up[3],
+        up[4] as f64 / (1024.0 * 1024.0),
+        n(wb),
+        n(dc),
+    );
+}
+
+#[cfg(test)]
+mod entry_cache_tests {
+    use super::*;
+
+    /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C61's unit test.
+    #[test]
+    fn c61_entry_cache_hit_invalidation_and_owed_bypass() {
+        let mut cache = EntryCache::default();
+        let now = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+        cache.sync(100, 1, 0x1000, now.moved);
+
+        let rec = [0x1111, 0x2222, 0x3333, 0x4444];
+        let entry = Entry { word: 42, owed: false, lasts: Lasts::Counts, own: Own::None };
+        cache.insert(rec, 0, &entry, false, now);
+
+        // Same counts: a ready hit even when read.
+        let (hit, was_bytes) = cache.lookup(rec, 0, now, true).expect("hit");
+        assert_eq!(hit.word, 42);
+        assert!(!hit.owed);
+        assert!(!was_bytes);
+
+        // Another kind: a miss.
+        assert!(cache.lookup(rec, 1, now, true).is_none());
+
+        // Buffers emptied: bypassed when read, owed when not.
+        let emptied = Counts { moved: 1, buffers: 11, textures: 20, objects: 30 };
+        assert!(cache.lookup(rec, 0, emptied, true).is_none());
+        let (hit_unread, _) = cache.lookup(rec, 0, emptied, false).expect("unread hit");
+        assert!(hit_unread.owed);
+
+        // Context change (moved bumped): a new epoch, a miss.
+        cache.sync(100, 1, 0x1000, 2);
+        assert!(cache.lookup(rec, 0, now, false).is_none());
     }
 }

@@ -91,20 +91,53 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_INDEX_INPUT: u32 = 0x4;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
+const SYNC_RENDER_TARGET: u32 = 0x40;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+const SYNC_CLEAR_UAV: u32 = 0x8000;
+const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+const SYNC_COPY_RTAS: u32 = 0x100_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_RTAS_READ: u32 = 0x4000;
+const ACCESS_RTAS_WRITE: u32 = 0x8000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+
+// (Atlas Package v2.2 (GPL-3.0-or-later), Loom: the bits the Loom barrier work names.)
+const _: () = {
+    use windows::Win32::Graphics::Direct3D12::*;
+    assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+    assert!(SYNC_RENDER_TARGET == D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32);
+    assert!(SYNC_RAYTRACING == D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+    assert!(SYNC_CLEAR_UAV == D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32);
+    assert!(SYNC_BUILD_RTAS == D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32);
+    assert!(SYNC_COPY_RTAS == D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32);
+    assert!(ACCESS_VERTEX_BUFFER == D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32);
+    assert!(ACCESS_CONSTANT_BUFFER == D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32);
+    assert!(ACCESS_INDEX_BUFFER == D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
+    assert!(ACCESS_RENDER_TARGET == D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32);
+    assert!(ACCESS_DEPTH_STENCIL_READ == D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32);
+    assert!(ACCESS_RESOLVE_SOURCE == D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
+    assert!(ACCESS_RTAS_READ == D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32);
+    assert!(ACCESS_RTAS_WRITE == D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32);
+};
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
@@ -709,6 +742,10 @@ impl Read {
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
     fn widen(&mut self) {
+        if crate::perf_flags::narrow_indirect() {
+            // (Loom C15 G1: the clamp orders its own read, `Wait::ClampBefore`)
+            return;
+        }
         for g in &mut self.kept {
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
@@ -732,8 +769,21 @@ impl Read {
                 self.any_access += 1;
             }
         }
+        if self.any_access > 0 {
+            crate::drains::add(crate::drains::BARRIERS_ANY_ACCESS, u64::from(self.any_access));
+        }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+    }
+
+    /// (Loom C27/C32) [`narrow_to_compute`] of the kept entries, and with `textures`
+    /// [`narrow_textures_to_compute`] of the texture entries: how many changed.
+    fn narrow_to_compute(&mut self, level: u8, textures: bool) -> u32 {
+        let mut n = narrow_to_compute(&mut self.kept, level);
+        if textures {
+            n += narrow_textures_to_compute(&mut self.textures, level);
+        }
+        n
     }
 
     /// Deduplicates and coalesces redundant `D3D12_GLOBAL_BARRIER` entries within
@@ -966,6 +1016,10 @@ pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// Before the clamp's dispatch, with `LARP_NARROW_INDIRECT=1`: its read
+    /// of the record after the work before (Atlas Package v2.2
+    /// (GPL-3.0-or-later), Loom C15 G1; scoped with C51C).
+    ClampBefore,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -973,6 +1027,12 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Before a copy whose source is a buffer: as [`Wait::CopyBefore`], or
+    /// with `LARP_SCOPED_COPY_BARRIER=1` the buffer stages only, so render
+    /// target and depth work is not drained (larp-dilih 1.2.4.2).
+    BufferCopyBefore,
+    /// After a buffer copy: as [`Wait::CopyAfter`], or scoped as above.
+    BufferCopyAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -993,14 +1053,63 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
+        self.global_for(crate::perf_flags::scoped_copy_barrier(), crate::rt::active(), crate::perf_flags::deep_barriers())
+    }
+
+    /// [`Wait::global`] with `LARP_SCOPED_COPY_BARRIER`, whether host ray
+    /// tracing is set up (the scoped waits take its stages then) and
+    /// `LARP_DEEP_BARRIERS` given (Atlas Package v2.2 (GPL-3.0-or-later)).
+    fn global_for(self, scoped: bool, raytracing: bool, deep: bool) -> Global {
+        let (rt_sync, rt_access) = if raytracing {
+            (SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS, ACCESS_RTAS_READ | ACCESS_RTAS_WRITE)
+        } else {
+            (0, 0)
+        };
+        let buffer_sync = SYNC_ALL_SHADING
+            | SYNC_COMPUTE_SHADING
+            | SYNC_COPY
+            | SYNC_INDEX_INPUT
+            | SYNC_EXECUTE_INDIRECT
+            | SYNC_CLEAR_UAV
+            | rt_sync;
+        let buffer_access = ACCESS_VERTEX_BUFFER
+            | ACCESS_CONSTANT_BUFFER
+            | ACCESS_INDEX_BUFFER
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_SHADER_RESOURCE
+            | ACCESS_INDIRECT_ARGUMENT
+            | ACCESS_COPY_DEST
+            | ACCESS_COPY_SOURCE
+            | rt_access;
         match self {
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            // (Loom C51C) scoped: compute, copy and clear writes before; the clamp's read after.
+            Wait::ClampBefore if scoped && deep => Global {
+                sync: [SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING],
+                access: [
+                    ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
+                    ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+                ],
+            },
+            Wait::ClampBefore => Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::BufferCopyBefore if scoped => Global {
+                sync: [buffer_sync, SYNC_COPY],
+                access: [buffer_access, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+            },
+            Wait::CopyBefore | Wait::BufferCopyBefore => {
+                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
+            }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::BufferCopyAfter if scoped => Global {
+                sync: [SYNC_COPY, buffer_sync],
+                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access],
+            },
+            Wait::CopyAfter | Wait::BufferCopyAfter => {
+                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
+            }
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1010,9 +1119,12 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::ClampBefore => "before a clamp",
             Wait::CopyBefore => "before a copy on the card",
+            Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
+            Wait::BufferCopyAfter => "after a buffer copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1020,14 +1132,624 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::ClampAfter | Wait::ClampBefore => stats::SITE_CLAMP_AFTER,
+            Wait::CopyBefore | Wait::BufferCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+
+    /// Its `LARP_DRAIN_COUNT` counter.
+    fn drain(self) -> usize {
+        match self {
+            Wait::ClampAfter => crate::drains::CLAMP_AFTER,
+            Wait::ClampBefore => crate::drains::CLAMP_BEFORE,
+            Wait::CopyBefore | Wait::BufferCopyBefore => crate::drains::COPY_BEFORE,
+            Wait::CopyBetween => crate::drains::COPY_BETWEEN,
+            Wait::CopyAfter | Wait::BufferCopyAfter => crate::drains::COPY_AFTER,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump => crate::drains::FULL,
+        }
+    }
 }
+
+/// (Loom C56) What a deferred `CopyAfter` and the `CopyBefore` right behind it
+/// collapse into: copies before, copies after, both directions of each (the
+/// layer's own `CopyBetween` names one direction only).
+const COPY_BATCH_BETWEEN: Global = Global {
+    sync: [SYNC_COPY, SYNC_COPY],
+    access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+};
+
+// ---- Atlas Package v2.2 (GPL-3.0-or-later), Loom C27/C32/C34/C41/C42/C46/C50A/C51/C56/C65A/C67 ----
+
+/// (C27) Shading stages: vertex, pixel, compute, all shading, non-pixel.
+const SYNC_SHADING: u32 = 0x8 | 0x10 | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | 0x2000;
+/// (C27) What SyncBefore must name to wait for compute: all, compute, all shading, non-pixel.
+const SYNC_HAS_COMPUTE: u32 = SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | 0x2000;
+/// (C27) Accesses a compute stage can have: constant, unordered, shader read.
+const ACCESS_COMPUTE: u32 = ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
+/// (C27) SyncBefore scopes after which a chain may start: all work, all shading.
+const BROAD: u32 = SYNC_ALL | SYNC_ALL_SHADING;
+
+/// (C27) Inside a compute chain of `level` (`LARP_COMPUTE_CHAIN`): each global entry whose
+/// SyncBefore names more than compute shading (and compute among it), whose AccessBefore a
+/// compute stage can have, and, in a chain started by an all-shading barrier (level 1), whose
+/// syncs name shading stages only, gets SyncBefore COMPUTE_SHADING. How many entries changed.
+///
+/// A chain starts at a title call whose entries order all work (or all shading) before them
+/// for all work (all shading) after them, and ends at anything but a compute dispatch: work
+/// before the chain's start is already ordered for all that follows, and since then only
+/// compute shaders ran.
+fn narrow_to_compute(kept: &mut [Global], level: u8) -> u32 {
+    let mut n = 0;
+    for g in kept.iter_mut() {
+        let [before, after] = g.sync;
+        let wider = before & !SYNC_COMPUTE_SHADING != 0 && before & SYNC_HAS_COMPUTE != 0;
+        let access = g.access[0] & !ACCESS_COMPUTE == 0;
+        let covered = level >= 2 || (level == 1 && before & !SYNC_SHADING == 0 && after & !SYNC_SHADING == 0);
+        if wider && access && covered {
+            g.sync[0] = SYNC_COMPUTE_SHADING;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// (C32) Texture layouts compute dispatches can use without graphics-only writes.
+fn compute_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMMON | LAYOUT_GENERIC_READ | LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_GENERIC_READ
+    )
+}
+
+/// (C32) Inside a compute chain of `level` (`LARP_COMPUTE_CHAIN_TEX`): narrows texture barriers
+/// whose SyncBefore waits for more than compute shading (including compute), whose AccessBefore
+/// and LayoutBefore are compute-compatible, and whose SyncAfter the chain covers (allowing the
+/// host-added SYNC_COPY on GENERIC_READ transitions). How many entries changed.
+fn narrow_textures_to_compute(textures: &mut [Texture], level: u8) -> u32 {
+    let mut n = 0;
+    for t in textures.iter_mut() {
+        let [before, after] = t.sync;
+        let wider = before & !SYNC_COMPUTE_SHADING != 0 && before & SYNC_HAS_COMPUTE != 0;
+        let access = t.access[0] & !ACCESS_COMPUTE == 0;
+        let layout = compute_layout(t.layout[0]);
+        let after_ok = (after & !SYNC_SHADING == 0)
+            || (t.layout[1] == LAYOUT_GENERIC_READ && after & !(SYNC_SHADING | SYNC_COPY) == 0);
+        let covered = level >= 2 || (level == 1 && before & !SYNC_SHADING == 0 && after_ok);
+        if wider && access && layout && covered {
+            t.sync[0] = SYNC_COMPUTE_SHADING;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// (C41/C42, C51A, C67B) Narrows pure-shading `SyncAfter` on global and compute-compatible
+/// texture barriers before a compute dispatch to `SYNC_COMPUTE_SHADING` (keeping `SYNC_COPY`
+/// with `LARP_DEEP_BARRIERS`): `(narrowed, access mask whose graphics sync is deferred)`.
+fn narrow_sync_after_for_dispatch(globals: &mut [Global], textures: &mut [Texture], deep: bool) -> (u32, u32) {
+    let mut n = 0u32;
+    let mut deferred = 0u32;
+    for g in globals.iter_mut() {
+        let after = g.sync[1];
+        let wider = after & !SYNC_COMPUTE_SHADING != 0 && after & SYNC_HAS_COMPUTE != 0;
+        let shading_only = after & !SYNC_SHADING == 0;
+        let access_ok = g.access[1] == ACCESS_COMMON || g.access[1] & !ACCESS_COMPUTE == 0;
+        if wider && shading_only && access_ok {
+            g.sync[1] = SYNC_COMPUTE_SHADING;
+            deferred |= g.access[1];
+            n += 1;
+        } else if deep
+            && (after & SYNC_HAS_COMPUTE != 0)
+            && (after & !(SYNC_SHADING | SYNC_COPY) == 0)
+            && (after & SYNC_SHADING & !SYNC_COMPUTE_SHADING != 0)
+            && (g.access[1] != ACCESS_COMMON && (g.access[1] & !(ACCESS_COMPUTE | ACCESS_COPY_SOURCE) == 0))
+        {
+            // (C67B) `SYNC_ALL_SHADING | SYNC_COPY`: copy kept, graphics shading deferred.
+            g.sync[1] = SYNC_COMPUTE_SHADING | (after & SYNC_COPY);
+            deferred |= g.access[1] & !ACCESS_COPY_SOURCE;
+            n += 1;
+        }
+    }
+    for t in textures.iter_mut() {
+        let after = t.sync[1];
+        let wider = after & !SYNC_COMPUTE_SHADING != 0 && after & SYNC_HAS_COMPUTE != 0;
+        let shading_only = after & !SYNC_SHADING == 0;
+        let access_ok = t.access[1] == ACCESS_COMMON || t.access[1] & !ACCESS_COMPUTE == 0;
+        if wider && shading_only && access_ok && compute_layout(t.layout[1]) {
+            t.sync[1] = SYNC_COMPUTE_SHADING;
+            deferred |= t.access[1];
+            n += 1;
+        } else if deep
+            && t.layout[1] == LAYOUT_GENERIC_READ
+            && (after & SYNC_HAS_COMPUTE != 0)
+            && (after & !(SYNC_SHADING | SYNC_COPY) == 0)
+            && (after & SYNC_SHADING & !SYNC_COMPUTE_SHADING != 0)
+            && (t.access[1] & !(ACCESS_COMPUTE | ACCESS_COPY_SOURCE) == 0)
+        {
+            // (C51A) GENERIC_READ transitions carry SYNC_COPY | COPY_SOURCE (`side`).
+            t.sync[1] = SYNC_COMPUTE_SHADING | (after & SYNC_COPY);
+            deferred |= t.access[1] & !ACCESS_COPY_SOURCE;
+            n += 1;
+        }
+    }
+    (n, deferred)
+}
+
+/// (C51B, `LARP_DEEP_BARRIERS`) Texture barriers refined before they are recorded: pure
+/// read-to-read same-layout entries (no write, no discard) are dropped; `SyncBefore` of a pure
+/// `RENDER_TARGET` / `DEPTH_STENCIL_WRITE` write before is narrowed to its own stage. How many
+/// changed.
+fn refine_textures(textures: &mut Vec<Texture>) -> u32 {
+    const READ_ONLY_TEX: u32 =
+        ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE;
+    let mut changed = 0u32;
+    textures.retain_mut(|t| {
+        if t.layout[0] == t.layout[1]
+            && t.layout[0] != LAYOUT_UNDEFINED
+            && t.flags == 0
+            && t.access[0] != ACCESS_COMMON
+            && t.access[1] != ACCESS_COMMON
+            && t.access[0] != ACCESS_NO_ACCESS
+            && t.access[1] != ACCESS_NO_ACCESS
+            && (t.access[0] & !READ_ONLY_TEX == 0)
+            && (t.access[1] & !READ_ONLY_TEX == 0)
+        {
+            changed += 1;
+            return false;
+        }
+        if t.layout[0] == LAYOUT_RENDER_TARGET
+            && t.access[0] == ACCESS_RENDER_TARGET
+            && t.sync[0] != SYNC_RENDER_TARGET
+            && (t.sync[0] & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_RENDER_TARGET) != 0)
+        {
+            t.sync[0] = SYNC_RENDER_TARGET;
+            changed += 1;
+        } else if t.layout[0] == LAYOUT_DEPTH_STENCIL_WRITE
+            && t.access[0] == ACCESS_DEPTH_STENCIL_WRITE
+            && t.sync[0] != SYNC_DEPTH_STENCIL
+            && (t.sync[0] & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL) != 0)
+        {
+            t.sync[0] = SYNC_DEPTH_STENCIL;
+            changed += 1;
+        }
+        true
+    });
+    changed
+}
+
+/// (C46, adapted from VIKit d50d6df8) A compound sync mask with the stage bits it stands for.
+/// `SYNC_ALL` stands for every bit (Kestrel: not only the title's image, so that no narrower
+/// mask is ever taken to cover it).
+fn sync_expand(sync: u32) -> u32 {
+    const SYNC_DRAW: u32 = 0x2;
+    const SYNC_VERTEX_SHADING: u32 = 0x8;
+    const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+    let mut s = sync;
+    if s & SYNC_ALL != 0 {
+        return !0x8000_0000;
+    }
+    if s & SYNC_DRAW != 0 {
+        s |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
+    }
+    if s & SYNC_ALL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_NON_PIXEL_SHADING;
+    }
+    if s & SYNC_NON_PIXEL_SHADING != 0 {
+        s |= SYNC_VERTEX_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    s
+}
+
+fn sync_covers(big: u32, small: u32) -> bool {
+    const SYNC_SPLIT: u32 = 0x8000_0000;
+    if (big | small) & SYNC_SPLIT != 0 {
+        return big == small;
+    }
+    if big & SYNC_ALL != 0 {
+        return true;
+    }
+    let small = sync_expand(small);
+    sync_expand(big) & small == small
+}
+
+fn access_covers(big: u32, small: u32) -> bool {
+    if big == ACCESS_NO_ACCESS || small == ACCESS_NO_ACCESS {
+        return big == small;
+    }
+    big == ACCESS_COMMON || (small != ACCESS_COMMON && big & small == small)
+}
+
+/// (C46) Whether global barrier `big` covers every stage and access of `small`.
+fn global_subsumes(big: Global, small: Global) -> bool {
+    sync_covers(big.sync[0], small.sync[0])
+        && sync_covers(big.sync[1], small.sync[1])
+        && access_covers(big.access[0], small.access[0])
+        && access_covers(big.access[1], small.access[1])
+}
+
+/// (C46) Drops each global barrier of `globals` a wider one there covers.
+fn subsume_globals(globals: &mut Vec<Global>) {
+    if globals.len() <= 1 {
+        return;
+    }
+    let mut kept: Vec<Global> = Vec::with_capacity(globals.len());
+    for g in globals.drain(..) {
+        if kept.iter().any(|&prev| global_subsumes(prev, g)) {
+            continue;
+        }
+        kept.retain(|&prev| !global_subsumes(g, prev));
+        kept.push(g);
+    }
+    *globals = kept;
+}
+
+/// (C34/C41/C50A/C56) Barriers of a host list held back until its next GPU command.
+#[derive(Default)]
+pub(crate) struct PendingBarriers {
+    globals: Vec<Global>,
+    textures: Vec<Texture>,
+    calls: u32,
+    /// (C41) Access mask of the deferred `COMPUTE_SHADING -> ALL_SHADING` sync.
+    deferred_gfx_access: u32,
+    /// (C50A/C67A) A post-build / post-copy ray-tracing barrier held back.
+    deferred_rt: bool,
+    /// (C67A) Whether the held-back batch is of top levels: BLAS and TLAS never overlap.
+    deferred_rt_is_top: bool,
+    /// (C50A) Scratch and destination GPU VA ranges `[start, end)` of the batches held back.
+    rt_ranges: Vec<(u64, u64)>,
+    /// (C56) A held-back `CopyAfter` / `BufferCopyAfter`.
+    deferred_copy_after: Option<Wait>,
+}
+
+// SAFETY: `Texture::resource` points to a live host texture the list holds
+// (`HostList::stated`) until it is reset, when this is emptied.
+unsafe impl Send for PendingBarriers {}
+
+impl PendingBarriers {
+    fn clear(&mut self) {
+        self.clear_pending();
+        self.deferred_gfx_access = 0;
+        self.deferred_rt = false;
+        self.deferred_rt_is_top = false;
+        self.rt_ranges.clear();
+        self.deferred_copy_after = None;
+    }
+
+    fn clear_pending(&mut self) {
+        self.globals.clear();
+        self.textures.clear();
+        self.calls = 0;
+    }
+
+    /// Whether a texture of `incoming` names a resource already held back.
+    fn conflicts_texture(&self, incoming: &[Texture]) -> bool {
+        !self.textures.is_empty() && incoming.iter().any(|t| self.textures.iter().any(|p| p.resource == t.resource))
+    }
+
+    /// Adds a title call's entries (C46: the globals deduplicated, covered ones dropped).
+    fn push(&mut self, globals: &[Global], textures: &[Texture]) {
+        for &g in globals {
+            if self.globals.iter().any(|&prev| global_subsumes(prev, g)) {
+                continue;
+            }
+            self.globals.retain(|&prev| !global_subsumes(g, prev));
+            self.globals.push(g);
+        }
+        self.textures.extend_from_slice(textures);
+        self.calls += 1;
+    }
+}
+
+/// What `crate::barriers` keeps of a host list (`HostList::barrier_state`):
+/// the barriers held back (Loom C34/C41/C50A/C56) and its compute chain (C27).
+#[derive(Default)]
+pub(crate) struct ListBarriers {
+    pending: std::sync::Mutex<PendingBarriers>,
+    /// Title barriers or a `CopyAfter` held back (lock-free check).
+    has_pending: std::sync::atomic::AtomicBool,
+    /// A deferred graphics sync or ray-tracing barrier held back.
+    has_deferred_gfx: std::sync::atomic::AtomicBool,
+    /// (C27) The chain's level: 0 none, 1 since a barrier that ordered all shading before it
+    /// for all shading after it, 2 all work for all work; only compute dispatches since.
+    chain: std::sync::atomic::AtomicU8,
+}
+
+impl ListBarriers {
+    fn pending(&self) -> std::sync::MutexGuard<'_, PendingBarriers> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn chain_level(&self) -> u8 {
+        self.chain.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn chain_break(&self) {
+        self.chain.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// (C27) A barrier was recorded with these syncs (or'ed over its entries): one that orders
+    /// all work (2) or all shading (1) before it for as much after it starts a chain.
+    fn chain_barrier(&self, before: u32, after: u32) {
+        let level = if before & SYNC_ALL != 0 && after & SYNC_ALL != 0 {
+            2
+        } else if before & BROAD != 0 && after & BROAD != 0 {
+            1
+        } else {
+            return;
+        };
+        self.chain.store(level, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The list was reset (`HostList::clear`): nothing held back, no chain.
+pub(crate) fn reset(list: &HostList) {
+    let b = &list.barrier_state;
+    b.has_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+    b.has_deferred_gfx.store(false, std::sync::atomic::Ordering::Relaxed);
+    b.pending().clear();
+    b.chain_break();
+}
+
+/// (C27) Work on `list` that is not a compute dispatch (a query, a cache
+/// action of the title's): its compute chain ends.
+pub(crate) fn chain_break(list: &HostList) {
+    list.barrier_state.chain_break();
+}
+
+/// (C56) Count of `CopyAfter + CopyBefore` pairs collapsed or subsumed.
+static COPY_BATCH_COLLAPSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Takes the C56 collapsed copy-barrier count since the last report.
+pub(crate) fn take_copy_batch_collapsed() -> u64 {
+    COPY_BATCH_COLLAPSED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// (C50A/C67A) The post-build / post-copy barrier of a held-back ray-tracing batch.
+fn rt_post_global() -> Global {
+    Global {
+        sync: [
+            SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING,
+            SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY,
+        ],
+        access: [
+            ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+            ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE,
+        ],
+    }
+}
+
+/// (C50A) Whether a half-open range `[s, e)` of `a` meets one of `b`.
+fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|&(s1, e1)| b.iter().any(|&(s2, e2)| s1 < e2 && s2 < e1))
+}
+
+/// (C65A) What [`prepare_blas_batch`] found, for the `rt_blas` counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlasBatchPrep {
+    /// A disjoint batch of the same level right behind one held back: it overlaps.
+    Overlap,
+    /// No batch held back on this list.
+    First,
+    /// A batch held back, but title barriers or a deferred sync were pending (flushed).
+    PendingBarrier,
+    /// A batch held back whose scratch / destination ranges meet this one's (flushed).
+    ScratchOverlap,
+}
+
+impl BlasBatchPrep {
+    pub(crate) fn is_overlap(self) -> bool {
+        matches!(self, Self::Overlap)
+    }
+}
+
+/// (C50A/C65A/C67A) Before a pure bottom-level (`is_top` false) or pure top-level batch whose
+/// scratch and destination ranges are `ranges`: [`BlasBatchPrep::Overlap`] when a batch of the
+/// same level is held back on `list` with nothing else pending and no range shared (the ranges
+/// are added; the caller skips its barrier before the builds). Else everything held back is
+/// recorded first. BLAS and TLAS batches never overlap.
+pub(crate) fn prepare_blas_batch(list: &HostList, ranges: &[(u64, u64)], is_top: bool) -> BlasBatchPrep {
+    let b = &list.barrier_state;
+    let mut reason = BlasBatchPrep::First;
+    if b.has_deferred_gfx.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut p = b.pending();
+        if p.deferred_rt && p.deferred_rt_is_top == is_top {
+            if !p.globals.is_empty() || !p.textures.is_empty() || p.deferred_gfx_access != 0 || p.deferred_copy_after.is_some()
+            {
+                reason = BlasBatchPrep::PendingBarrier;
+            } else if ranges_overlap(&p.rt_ranges, ranges) {
+                reason = BlasBatchPrep::ScratchOverlap;
+            } else {
+                p.rt_ranges.extend_from_slice(ranges);
+                return BlasBatchPrep::Overlap;
+            }
+        }
+    }
+    flush(list);
+    reason
+}
+
+/// (C50A/C67A) Holds back the post-build / post-copy barrier of a pure-BLAS or pure-TLAS batch
+/// until the next batch of the other level, dispatch, draw, copy, conflicting batch, or close.
+pub(crate) fn defer_rt_post_barrier(list: &HostList, ranges: &[(u64, u64)], is_top: bool) {
+    let b = &list.barrier_state;
+    let mut p = b.pending();
+    if !p.deferred_rt {
+        p.rt_ranges.clear();
+        p.rt_ranges.extend_from_slice(ranges);
+        p.deferred_rt = true;
+        p.deferred_rt_is_top = is_top;
+    }
+    b.has_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+    b.has_deferred_gfx.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Records everything held back on `list` (title barriers, the deferred
+/// graphics sync, a ray-tracing or copy barrier), before a command that is not
+/// a compute dispatch (draw, copy, clear, resolve, value write, a pass of the
+/// layer's, close). Its compute chain ends (C27). Lock-free when nothing is
+/// held back.
+#[inline]
+pub(crate) fn flush(list: &HostList) {
+    list.barrier_state.chain_break();
+    flush_pending(list);
+}
+
+/// [`flush`], except that a held-back bottom- or top-level build barrier
+/// (C50A) alone stays held back (for passes of `crate::rt` that write
+/// buffers of their own). The compute chain ends.
+pub(crate) fn flush_unless_rt_only(list: &HostList) {
+    let b = &list.barrier_state;
+    let rt_only = {
+        let p = b.pending();
+        p.deferred_rt
+            && p.globals.is_empty()
+            && p.textures.is_empty()
+            && p.deferred_gfx_access == 0
+            && p.deferred_copy_after.is_none()
+    };
+    if rt_only {
+        b.chain_break();
+    } else {
+        flush(list);
+    }
+}
+
+/// [`flush`] without ending the compute chain.
+#[inline]
+fn flush_pending(list: &HostList) {
+    let b = &list.barrier_state;
+    if !b.has_pending.load(std::sync::atomic::Ordering::Relaxed)
+        && !b.has_deferred_gfx.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    flush_slow(list);
+}
+
+/// (C41) Records the title barriers held back on `list` right before a
+/// compute dispatch, their pure-shading SyncAfter narrowed to compute with
+/// `LARP_SYNC_AFTER_COMPUTE=1` (the graphics sync deferred). A deferred
+/// graphics sync alone stays deferred. Lock-free when nothing is held back.
+#[inline]
+pub(crate) fn flush_for_dispatch(list: &HostList) {
+    if !list.barrier_state.has_pending.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    flush_dispatch_slow(list);
+}
+
+/// (C56) The held-back copy barrier into `p`'s globals, unless one there covers it.
+fn take_copy_after(p: &mut PendingBarriers, deep: bool) {
+    if let Some(w) = p.deferred_copy_after.take() {
+        let g = w.global_for(crate::perf_flags::scoped_copy_barrier(), crate::rt::active(), deep);
+        if p.globals.iter().any(|e| global_subsumes(*e, g)) {
+            COPY_BATCH_COLLAPSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            p.globals.push(g);
+        }
+    }
+}
+
+#[cold]
+fn flush_slow(list: &HostList) {
+    let b = &list.barrier_state;
+    let mut p = b.pending();
+    b.has_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+    b.has_deferred_gfx.store(false, std::sync::atomic::Ordering::Relaxed);
+    if p.deferred_rt {
+        p.globals.push(rt_post_global());
+        p.deferred_rt = false;
+        p.rt_ranges.clear();
+    }
+    take_copy_after(&mut p, crate::perf_flags::deep_barriers());
+    if p.deferred_gfx_access != 0 {
+        let deferred = p.deferred_gfx_access;
+        let access = if deferred == ALL_ACCESS {
+            [ACCESS_COMMON, ACCESS_COMMON]
+        } else {
+            [ACCESS_UNORDERED_ACCESS, deferred]
+        };
+        let g = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access };
+        let covered = p.globals.iter().any(|e| {
+            e.sync[0] & SYNC_HAS_COMPUTE != 0
+                && e.sync[1] & (SYNC_ALL | SYNC_ALL_SHADING) != 0
+                && (e.access[0] == ACCESS_COMMON || e.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+                && (e.access[1] == ACCESS_COMMON || (deferred != ALL_ACCESS && e.access[1] & deferred == deferred))
+        });
+        if !covered {
+            p.globals.push(g);
+        }
+        p.deferred_gfx_access = 0;
+    }
+    if !p.globals.is_empty() || !p.textures.is_empty() {
+        subsume_globals(&mut p.globals);
+        record(&list.list7, &p.globals, &p.textures);
+        if p.calls > 1 {
+            crate::drains::add(crate::drains::BARRIERS_COALESCED, u64::from(p.calls - 1));
+        }
+    }
+    p.clear_pending();
+}
+
+#[cold]
+fn flush_dispatch_slow(list: &HostList) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = &list.barrier_state;
+    let mut p = b.pending();
+    b.has_pending.store(false, Relaxed);
+    let had_rt = std::mem::take(&mut p.deferred_rt);
+    if had_rt {
+        p.rt_ranges.clear();
+    }
+    let had_copy = p.deferred_copy_after.is_some();
+    if (had_rt || had_copy) && p.deferred_gfx_access == 0 {
+        b.has_deferred_gfx.store(false, Relaxed);
+    }
+    if p.globals.is_empty() && p.textures.is_empty() && !had_rt && !had_copy {
+        p.clear_pending();
+        return;
+    }
+    let deep = crate::perf_flags::deep_barriers();
+    take_copy_after(&mut p, deep);
+    if crate::perf_flags::sync_after_compute() && (!p.globals.is_empty() || !p.textures.is_empty()) {
+        // (Series X note: a compute list has no graphics stages; a deferred SYNC_ALL_SHADING
+        // recorded at its Close() is refused by D3D12. Nothing is narrowed on one.)
+        // SAFETY: a plain query of a live list.
+        let compute_list = unsafe { list.list.GetType() }
+            == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if !compute_list {
+            let pb = &mut *p;
+            let (n, deferred) = narrow_sync_after_for_dispatch(&mut pb.globals, &mut pb.textures, deep);
+            if n > 0 {
+                subsume_globals(&mut p.globals);
+                crate::drains::add(crate::drains::SYNC_AFTER_NARROWED, u64::from(n));
+                // (an access of 0 is COMMON: any; kept apart from "nothing deferred" by the flag)
+                p.deferred_gfx_access |= if deferred == ACCESS_COMMON { ALL_ACCESS } else { deferred };
+                b.has_deferred_gfx.store(true, Relaxed);
+            }
+        }
+    }
+    if had_rt {
+        p.globals.push(rt_post_global());
+        subsume_globals(&mut p.globals);
+    }
+    if !p.globals.is_empty() || !p.textures.is_empty() {
+        record(&list.list7, &p.globals, &p.textures);
+    }
+    if p.calls > 1 {
+        crate::drains::add(crate::drains::BARRIERS_COALESCED, u64::from(p.calls - 1));
+    }
+    p.clear_pending();
+}
+
+/// (C41) "Any access" in a deferred graphics sync's mask (an entry whose AccessAfter is
+/// COMMON was narrowed): recorded as COMMON.
+const ALL_ACCESS: u32 = u32::MAX;
 
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
@@ -1045,6 +1767,57 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    // (Atlas Package v2.2 (GPL-3.0-or-later), Loom C56, `LARP_COPY_BATCH_BARRIERS`) A wait after
+    // a copy is held back: a copy right behind it waits for copies only (`COPY_BATCH_BETWEEN`),
+    // and a wider barrier recorded with it covers it.
+    if crate::perf_flags::copy_batch_barriers() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let b = &list.barrier_state;
+        match wait {
+            Wait::BufferCopyAfter | Wait::CopyAfter => {
+                let mut p = b.pending();
+                p.deferred_copy_after = match (p.deferred_copy_after, wait) {
+                    (Some(Wait::CopyAfter), _) | (_, Wait::CopyAfter) => Some(Wait::CopyAfter),
+                    _ => Some(Wait::BufferCopyAfter),
+                };
+                b.has_pending.store(true, Relaxed);
+                b.has_deferred_gfx.store(true, Relaxed);
+                b.chain_break();
+                return;
+            }
+            Wait::BufferCopyBefore | Wait::CopyBefore => {
+                let collapsed = {
+                    let mut p = b.pending();
+                    let alone =
+                        p.deferred_copy_after.is_some() && p.globals.is_empty() && p.textures.is_empty() && !p.deferred_rt;
+                    if alone {
+                        p.deferred_copy_after = None;
+                        b.has_pending.store(false, Relaxed);
+                        if p.deferred_gfx_access == 0 {
+                            b.has_deferred_gfx.store(false, Relaxed);
+                        }
+                    }
+                    alone
+                };
+                if collapsed {
+                    COPY_BATCH_COLLAPSED.fetch_add(1, Relaxed);
+                    crate::drains::add(crate::drains::COPY_BETWEEN, 1);
+                    b.chain_break();
+                    record(&list.list7, &[COPY_BATCH_BETWEEN], &[]);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::drains::add(wait.drain(), 1);
+    // (Loom C67B) The clamp before is a compute dispatch: what is deferred for graphics stays.
+    if wait == Wait::ClampBefore {
+        flush_for_dispatch(list);
+    } else {
+        flush_pending(list);
+    }
+    list.barrier_state.chain_break();
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1084,6 +1857,14 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    title_groups_as(list, count, groups, true)
+}
+
+/// [`title_groups`]; `may_hold`: the call may be held back and merged with
+/// the next (`LARP_BARRIER_COALESCE` / `LARP_SYNC_AFTER_COMPUTE`): a call of
+/// the title's own `Barrier`, not a transition a pass of the layer's records
+/// work right behind.
+fn title_groups_as(list: &HostList, count: u32, groups: *const u8, may_hold: bool) -> bool {
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1112,13 +1893,78 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        if !read.twins.is_empty() {
+            // (the twins' passes are work: what is held back goes first)
+            flush(list);
+        }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
+        }
+        if crate::perf_flags::deep_barriers() && !read.textures.is_empty() {
+            let n = refine_textures(&mut read.textures);
+            crate::drains::add(crate::drains::TEXTURES_REFINED, u64::from(n));
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            crate::drains::add(crate::drains::TITLE_CALLS, 1);
+            crate::drains::add(crate::drains::TITLE_GLOBALS, read.kept.len() as u64);
+            crate::drains::add(crate::drains::TITLE_TEXTURES, read.textures.len() as u64);
+            crate::drains::add(crate::drains::ORDERING_INDIRECT, u64::from(read.orders_indirect));
+            crate::drains::add(crate::drains::WIDENED, u64::from(read.widened));
+            // (Atlas Package v2.2 (GPL-3.0-or-later), Loom C27/C32 compute chain)
+            let chain = crate::perf_flags::compute_chain();
+            let chain_tex = crate::perf_flags::compute_chain_tex();
+            let b = &list.barrier_state;
+            if chain || chain_tex {
+                // (the call's own scopes, before any narrowing: whether it starts a chain)
+                let g_before = read.kept.iter().fold(0, |a, g| a | g.sync[0]);
+                let g_after = read.kept.iter().fold(0, |a, g| a | g.sync[1]);
+                let broad_global = read.kept.iter().any(|g| g.sync[0] & BROAD != 0 && g.sync[1] & BROAD != 0);
+                let all_compute_tex = read.textures.iter().all(|t| compute_layout(t.layout[0]));
+                let level = b.chain_level();
+                if level > 0 && (read.textures.is_empty() || (chain_tex && all_compute_tex)) {
+                    let n = read.narrow_to_compute(level, chain_tex);
+                    crate::drains::add(crate::drains::CHAIN_NARROWED_CALLS, u64::from(n > 0));
+                    crate::drains::add(crate::drains::CHAIN_NARROWED_ENTRIES, u64::from(n));
+                }
+                if !read.textures.is_empty() && !(chain_tex && all_compute_tex) {
+                    // A texture transition of graphics work ends the chain; a broad global
+                    // barrier of the same call may start a new one below.
+                    b.chain_break();
+                }
+                let can_start = if chain_tex {
+                    broad_global
+                } else {
+                    !read.kept.is_empty()
+                        && read.textures.is_empty()
+                        && read.kept.iter().all(|g| g.sync[0] & BROAD != 0 && g.sync[1] & BROAD != 0)
+                };
+                if can_start {
+                    b.chain_barrier(g_before, g_after);
+                }
+            }
+            // (Loom C34/C41) held back until the next command, merged with the calls behind it.
+            if may_hold
+                && read.twins.is_empty()
+                && (crate::perf_flags::barrier_coalesce() || crate::perf_flags::sync_after_compute())
+            {
+                let mut p = b.pending();
+                if p.conflicts_texture(&read.textures) {
+                    // (a texture named again: the earlier entries go first, in a call of their own)
+                    subsume_globals(&mut p.globals);
+                    record(&list.list7, &p.globals, &p.textures);
+                    if p.calls > 1 {
+                        crate::drains::add(crate::drains::BARRIERS_COALESCED, u64::from(p.calls - 1));
+                    }
+                    p.clear_pending();
+                }
+                p.push(&read.kept, &read.textures);
+                b.has_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                flush_pending(list);
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1150,7 +1996,8 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
         _pad: 0,
     };
     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    // (not held back: a pass of the layer's may record work right behind it, `crate::fsr`)
+    title_groups_as(list, 1, std::ptr::from_ref(&group).cast(), false);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -1158,6 +2005,8 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    crate::drains::add(crate::drains::FULL, 1);
+    flush(list);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -1670,5 +2519,221 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+// Atlas Package v2.2 (GPL-3.0-or-later): Loom's `barriers::tests` that apply to Kestrel.
+#[cfg(test)]
+mod loom_tests {
+    use super::*;
+
+    fn tex(sb: u32, sa: u32, ab: u32, aa: u32, lb: u32, la: u32) -> Texture {
+        Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], resource: std::ptr::null_mut(), sub: [0; 6], flags: 0 }
+    }
+
+    #[test]
+    fn narrow_to_compute_keeps_what_the_chain_does_not_cover() {
+        let g = |b, a, ab| Global { sync: [b, a], access: [ab, ACCESS_COMMON] };
+        let mut k = [g(SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS)];
+        assert_eq!(narrow_to_compute(&mut k, 1), 1);
+        assert_eq!(k[0].sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        let mut k = [g(SYNC_ALL, SYNC_ALL_SHADING, ACCESS_COMMON)];
+        assert_eq!(narrow_to_compute(&mut k, 1), 0);
+        assert_eq!(narrow_to_compute(&mut k, 2), 1);
+        let mut k = [g(SYNC_ALL, SYNC_ALL, ACCESS_COPY_DEST), g(SYNC_COMPUTE_SHADING, SYNC_ALL, ACCESS_COMMON)];
+        assert_eq!(narrow_to_compute(&mut k, 2), 0);
+        let mut k = [g(SYNC_ALL_SHADING, SYNC_EXECUTE_INDIRECT, ACCESS_UNORDERED_ACCESS)];
+        assert_eq!(narrow_to_compute(&mut k, 1), 0);
+    }
+
+    #[test]
+    fn narrow_sync_after_for_dispatch_narrows_shading_and_skips_indirect_and_all() {
+        let mut k = [
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] },
+            Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            },
+        ];
+        let mut tx = [
+            tex(SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE),
+            tex(SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS, 0x4, LAYOUT_UNORDERED_ACCESS, LAYOUT_RENDER_TARGET),
+        ];
+        for deep in [false, true] {
+            let (mut k, mut tx) = (k, tx);
+            let (n, deferred) = narrow_sync_after_for_dispatch(&mut k, &mut tx, deep);
+            assert_eq!(n, 2);
+            assert_eq!(k[0].sync[1], SYNC_COMPUTE_SHADING);
+            assert_eq!(tx[0].sync[1], SYNC_COMPUTE_SHADING);
+            assert_eq!(tx[1].sync[1], SYNC_ALL_SHADING);
+            assert_eq!(deferred, ACCESS_SHADER_RESOURCE);
+            assert_eq!(k[1].sync[1], SYNC_ALL);
+            assert_eq!(k[2].sync[1], SYNC_EXECUTE_INDIRECT);
+        }
+        // (the arrays above are untouched: `Copy`)
+        k[0].sync[1] = SYNC_ALL_SHADING;
+        tx[0].sync[1] = SYNC_ALL_SHADING;
+    }
+
+    #[test]
+    fn pending_barriers_merges_disjoint_and_splits_same_texture() {
+        let g = |sb, sa| Global { sync: [sb, sa], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] };
+        let t = |ptr: usize| {
+            let mut t = tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ);
+            t.resource = ptr as *mut _;
+            t
+        };
+        let mut p = PendingBarriers::default();
+        p.push(&[g(SYNC_ALL_SHADING, SYNC_ALL_SHADING)], &[t(0x100)]);
+        assert!(!p.conflicts_texture(&[t(0x200)]));
+        p.push(&[g(SYNC_ALL_SHADING, SYNC_ALL_SHADING)], &[t(0x200)]);
+        assert_eq!(p.globals.len(), 1);
+        assert_eq!(p.textures.len(), 2);
+        assert_eq!(p.calls, 2);
+        assert!(p.conflicts_texture(&[t(0x100)]));
+        p.clear();
+        assert!(p.globals.is_empty() && p.textures.is_empty() && p.calls == 0);
+    }
+
+    #[test]
+    fn narrow_textures_to_compute_covers_uav_to_generic_read_and_skips_rt() {
+        let mut ts = [
+            tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING | SYNC_COPY, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ),
+            tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS),
+            tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING | SYNC_COPY, ACCESS_COMMON, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ),
+        ];
+        assert_eq!(narrow_textures_to_compute(&mut ts, 1), 2);
+        assert_eq!(ts[0].sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COPY]);
+        assert_eq!(ts[1].sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(ts[2].sync[0], SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn scoped_buffer_copy_waits_leave_targets_and_depth_alone() {
+        const SYNC_DRAW: u32 = 0x2;
+        const SYNC_RESOLVE: u32 = 0x400;
+        let forbidden_sync = SYNC_ALL | SYNC_DRAW | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL | SYNC_RESOLVE;
+        let forbidden_access = ACCESS_RENDER_TARGET | ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ;
+        let rt_sync = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+        for raytracing in [false, true] {
+            let before = Wait::BufferCopyBefore.global_for(true, raytracing, true);
+            let after = Wait::BufferCopyAfter.global_for(true, raytracing, true);
+            assert_eq!(before.sync[1], SYNC_COPY);
+            assert_eq!(after.sync[0], SYNC_COPY);
+            assert_eq!(after.access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
+            assert_eq!(before.sync[0], after.sync[1]);
+            assert_eq!(before.access[0], after.access[1]);
+            assert_eq!(before.sync[0] & forbidden_sync, 0);
+            assert_eq!(before.access[0] & forbidden_access, 0);
+            assert_ne!(before.sync[0] & SYNC_ALL_SHADING, 0);
+            assert_eq!(before.sync[0] & rt_sync, if raytracing { rt_sync } else { 0 });
+            // Off: the full waits, as before.
+            for wait in [Wait::BufferCopyBefore, Wait::CopyBefore] {
+                assert_eq!(wait.global_for(false, raytracing, true), Wait::CopyBefore.global_for(true, raytracing, true));
+            }
+            for wait in [Wait::BufferCopyAfter, Wait::CopyAfter] {
+                assert_eq!(wait.global_for(false, raytracing, true), Wait::CopyAfter.global_for(true, raytracing, true));
+            }
+            assert_eq!(Wait::CopyBefore.global_for(true, raytracing, true).sync, [SYNC_ALL, SYNC_COPY]);
+            assert_eq!(Wait::CopyAfter.global_for(true, raytracing, true).sync, [SYNC_COPY, SYNC_ALL]);
+            assert!(before.global_takes() && after.global_takes());
+        }
+        // The layer's own waits are unchanged with every switch off.
+        assert_eq!(Wait::CopyBetween.global_for(false, false, false).access, [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST]);
+        assert_eq!(Wait::ClampBefore.global_for(false, true, true).sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+    }
+
+    #[test]
+    fn rt_parallel_blas_range_overlap_and_barrier() {
+        assert!(!ranges_overlap(&[(0x1000, 0x2000)], &[(0x2000, 0x3000)]));
+        assert!(ranges_overlap(&[(0x1000, 0x2000)], &[(0x1FFF, 0x3000)]));
+        assert!(ranges_overlap(&[(0x1000, 0x2000), (0x5000, 0x6000)], &[(0x5800, 0x5900)]));
+        assert!(!ranges_overlap(&[], &[(0x1000, 0x2000)]));
+        let g = rt_post_global();
+        assert_eq!(g.sync[0], SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING);
+        assert_ne!(g.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        assert_ne!(g.sync[1] & SYNC_BUILD_RTAS, 0);
+        assert_ne!(g.sync[1] & SYNC_COPY_RTAS, 0);
+        assert_ne!(g.sync[1] & SYNC_COPY, 0);
+        assert_ne!(g.access[0] & ACCESS_RTAS_WRITE, 0);
+        assert_ne!(g.access[1] & ACCESS_RTAS_READ, 0);
+        assert!(g.global_takes());
+    }
+
+    #[test]
+    fn c51_deep_barriers_narrow_generic_read_rt_dsv_and_clamp_before() {
+        let mut tx = [tex(
+            SYNC_COMPUTE_SHADING,
+            SYNC_ALL_SHADING | SYNC_COPY,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_GENERIC_READ,
+        )];
+        // Off (not deep): a SyncAfter with a copy is not narrowed.
+        let mut off = tx;
+        assert_eq!(narrow_sync_after_for_dispatch(&mut [], &mut off, false).0, 0);
+        let (n, deferred) = narrow_sync_after_for_dispatch(&mut [], &mut tx, true);
+        assert_eq!(n, 1);
+        assert_eq!(tx[0].sync[1], SYNC_COMPUTE_SHADING | SYNC_COPY);
+        assert_eq!(deferred, ACCESS_SHADER_RESOURCE);
+
+        let mut list = vec![
+            tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ),
+            tex(SYNC_ALL_SHADING, SYNC_ALL_SHADING, ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ),
+            tex(SYNC_ALL, SYNC_ALL_SHADING, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ),
+            // a discard is kept as it is
+            Texture { flags: 1, ..tex(SYNC_ALL, SYNC_ALL, ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ) },
+        ];
+        assert_eq!(refine_textures(&mut list), 3);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].sync[0], SYNC_RENDER_TARGET);
+        assert_eq!(list[1].sync[0], SYNC_DEPTH_STENCIL);
+        assert_eq!(list[2].flags, 1);
+
+        let clamp = Wait::ClampBefore.global_for(true, true, true);
+        assert_eq!(clamp.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING]);
+        assert!(clamp.global_takes());
+    }
+
+    #[test]
+    fn c56_copy_between_and_subsume() {
+        assert_eq!(COPY_BATCH_BETWEEN.sync, [SYNC_COPY, SYNC_COPY]);
+        assert!(COPY_BATCH_BETWEEN.global_takes());
+        let after = Wait::BufferCopyAfter.global_for(true, true, true);
+        let wide = Wait::CopyAfter.global_for(true, true, true);
+        assert!(global_subsumes(wide, after));
+        assert!(!global_subsumes(after, wide));
+    }
+
+    #[test]
+    fn c46_subsumption_keeps_the_wider_barrier() {
+        let narrow = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let wide = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS] };
+        let mut gs = vec![narrow, wide, narrow];
+        subsume_globals(&mut gs);
+        assert_eq!(gs, [wide]);
+        // SYNC_ALL is covered by SYNC_ALL alone.
+        let all = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        let shading = Global { sync: [SYNC_ALL_SHADING | SYNC_COPY | SYNC_INDEX_INPUT, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
+        assert!(global_subsumes(all, shading));
+        assert!(!global_subsumes(shading, all));
+        // NO_ACCESS covers only itself.
+        assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
+    }
+
+    #[test]
+    fn chain_levels() {
+        let b = ListBarriers::default();
+        assert_eq!(b.chain_level(), 0);
+        b.chain_barrier(SYNC_ALL_SHADING, SYNC_ALL_SHADING);
+        assert_eq!(b.chain_level(), 1);
+        b.chain_barrier(SYNC_ALL, SYNC_ALL);
+        assert_eq!(b.chain_level(), 2);
+        b.chain_barrier(SYNC_COMPUTE_SHADING, SYNC_ALL);
+        assert_eq!(b.chain_level(), 2);
+        b.chain_break();
+        assert_eq!(b.chain_level(), 0);
     }
 }

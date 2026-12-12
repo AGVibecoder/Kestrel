@@ -75,6 +75,24 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
+// The front end understands the title's archive format. Invoke it only after
+// device initialization, as part of the same startup gate as the PSO catalog.
+static ARCHIVE_PRELOAD: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+pub fn register_archive_preload(load: impl Fn() + Send + Sync + 'static) {
+    let _ = ARCHIVE_PRELOAD.set(Box::new(load));
+}
+
+/// Keep translations in the exact shader table used by pipeline creation.
+pub fn preload_title_shader(stage: &'static str, bytes: &[u8]) -> bool {
+    let program = shader(stage, bytes);
+    let Some(normal) = program.translated() else { return false };
+    if stage == "pixel" && !normal.replaced {
+        let _ = program.quad_translated();
+    }
+    true
+}
+
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -908,9 +926,28 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+/// The pipeline chunk loader (`LARP_CHUNKS=1`; Atlas Package v2.2, GPL-3.0-or-later).
+pub(crate) mod chunks;
 mod created;
 pub(crate) mod host;
+#[cfg(test)]
+mod keydump;
 mod make;
+
+/// Where the player is, and whether in a vehicle, for the chunk loader
+/// (`chunks::PositionSource`).
+pub use chunks::PositionSource;
+
+/// Starts the pipeline chunk loader (`LARP_CHUNKS=1`; Atlas Package v2.2)
+/// and the parts that work by place, with the player's position from
+/// `source`; called by the app once the title's image is mapped. Nothing
+/// without their switches.
+pub(crate) fn player_position() -> Option<([f32; 3], bool)> { crate::place::player() }
+pub(crate) fn blobs_dir() -> Option<&'static std::path::PathBuf> { blobs::dir() }
+
+pub fn chunks_install(source: PositionSource) {
+    chunks::install(source);
+}
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
