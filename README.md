@@ -1,5 +1,7 @@
 # Kestrel 2.1
 
+**New installations start with Game Default · Native.** Confirm your display resolution for 1:1 rendering with upscaling, anti-aliasing and frame generation off.
+
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
 **[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
@@ -28,16 +30,17 @@ These are recommended hardware targets. Minimum specs and performance at each re
 <details>
 <summary>Launcher defaults</summary>
 
-New installations start with Game Default. Choose your game folder and confirm the resolution. Upgrades keep your profile.
+Choose your game folder and confirm the resolution. In borderless mode, match the Windows desktop resolution to avoid extra scaling.
 
-| Setting | Recommended value |
+| Setting | Fresh install |
 |---|---|
 | Console | Xbox Series X |
 | Resolution | Your display’s native resolution |
 | Display mode | Borderless |
 | Frame rate cap, V-Sync and HDR | Off |
 | Ultrawide view (Hor+) | On automatically for resolutions wider than 16:9 |
-| Upscaler | Game Default, 67% with TAA |
+| Upscaler | Off (1:1) |
+| Native anti-aliasing | Off |
 | Frame generation | Off |
 | Keep the HUD sharp | Off |
 | Texture detail | Default (set in game) |
@@ -54,7 +57,7 @@ New installations start with Game Default. Choose your game folder and confirm t
 
 Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Applying the preset leaves these two switches unchanged.
 
-**Prefer full-resolution rendering?** Choose **No FG / No upscaling**. This requests 1:1 rendering and disables frame generation. Under Native anti-aliasing, choose Off or TAA. Expect higher GPU and memory use than FSR Quality.
+For more FPS, try **High FPS**. For 2/3 scale with game TAA and frame generation off, choose **Game Default**.
 
 </details>
 
@@ -69,7 +72,7 @@ Leave room for the Windows pagefile and shader cache.
 
 ## Reflection and lighting settings
 
-Kestrel reads the game’s graphics values before applying overrides and saves them separately for Series X and Series S. After your first run, close the game to see the captured values in Settings. A number outside the menu’s named choices is shown as recorded. Kestrel-only controls show their own defaults. The game’s initial render scale can differ from the 67% scale chosen by the Game Default preset.
+Setup and Settings keep the setting name, controls and help text. Recommendation badges and default subtitles have been removed. Ray tracing and volumetric controls still show captured game defaults inside their selectors after the first run for each console profile.
 
 On the observed Series X profile, reflection quality shows **Default (Low)** when the game controls it. Selecting **Low** explicitly stores that override. Both Game Default presets clear shadow and volumetric overrides. They save upscaling and frame generation as Off in the game settings file. Game Default still uses the game’s internal 2/3 scale, while Game Default · Native uses 1:1. The launcher rereads graphics settings after play.
 
@@ -115,8 +118,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.0.4`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1 notes](docs/2.1.md) for rendering and startup details.
-
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.0.5`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1 notes](docs/2.1.md) for rendering and startup details.
 
 ## Transferring Your Savefile
 

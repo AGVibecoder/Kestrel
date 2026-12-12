@@ -1458,36 +1458,7 @@ namespace GameLauncher
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(o.Kind == Kind.Folder ? 400 : 290) });
 
             var left = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 16, 0) };
-            string rec = inlineHelp ? RecommendedValue(o.Key) : null;
-            if (rec != null)
-            {
-                var titleRow = new StackPanel { Orientation = Orientation.Horizontal };
-                titleRow.Children.Add(new TextBlock { Text = o.Label, FontSize = 14, Foreground = Pal.Text, VerticalAlignment = VerticalAlignment.Center });
-                var recTag = new TextBlock
-                {
-                    Text = "Recommended: " + ChoiceLabel(o, rec),
-                    FontFamily = Pal.Semi,
-                    FontSize = 11,
-                    Foreground = string.Equals(Get(o.Key), rec, StringComparison.OrdinalIgnoreCase) ? Pal.Green : Pal.Amber,
-                    Margin = new Thickness(10, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center
-                };
-                string optKey = o.Key;
-                string recVal = rec;
-                _setupRefreshers.Add(delegate
-                {
-                    recTag.Foreground = string.Equals(Get(optKey), recVal, StringComparison.OrdinalIgnoreCase) ? Pal.Green : Pal.Amber;
-                });
-                titleRow.Children.Add(recTag);
-                left.Children.Add(titleRow);
-            }
-            else
-            {
-                left.Children.Add(new TextBlock { Text = o.Label, FontSize = 14, Foreground = Pal.Text });
-            }
-            string note = DefaultNote(o.Key);
-            if (note != null)
-                left.Children.Add(new TextBlock { Text = note, FontSize = 11, Foreground = Pal.Muted, Margin = new Thickness(0, 1, 0, 0) });
+            left.Children.Add(new TextBlock { Text = o.Label, FontSize = 14, Foreground = Pal.Text });
             if (inlineHelp)
                 left.Children.Add(new TextBlock { Text = o.Help, FontSize = 11.5, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
             g.Children.Add(left);
@@ -1525,12 +1496,10 @@ namespace GameLauncher
             var items = new StackPanel();
             var popup = new Popup { PlacementTarget = under, Placement = PlacementMode.Bottom, StaysOpen = false, Width = under.ActualWidth };
             string now = Get(o.Key);
-            string rec = _page == "setup" ? RecommendedValue(o.Key) : null;
             foreach (var c in o.Choices)
             {
                 var choice = c;
                 bool on = choice.Value == now;
-                bool isRec = rec != null && string.Equals(choice.Value, rec, StringComparison.OrdinalIgnoreCase);
                 string label = DisplayChoiceLabel(o, choice);
                 var item = new Border
                 {
@@ -1540,10 +1509,10 @@ namespace GameLauncher
                     Cursor = Cursors.Hand,
                     Child = new TextBlock
                     {
-                        Text = isRec ? label + "  (Recommended)" : label,
+                        Text = label,
                         FontFamily = Pal.Semi,
                         FontSize = 13,
-                        Foreground = on ? Pal.Red : (isRec ? Pal.Green : Pal.Text),
+                        Foreground = on ? Pal.Red : Pal.Text,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     }
@@ -1794,7 +1763,6 @@ namespace GameLauncher
         // Rows that depend on another setting are redrawn when it changes.
         private TextBlock _warnings;
         private TextBlock _folderCheck;
-        private readonly List<Action> _setupRefreshers = new List<Action>();
 
         private static readonly string[][] RtSettingMap =
         {
@@ -1998,8 +1966,6 @@ namespace GameLauncher
             if ((needRefresh || key == "console") && _page == "settings") { Show("settings"); return; }
             if (_warnings != null) UpdateWarnings();
             if (_folderCheck != null && key == "game_dir") UpdateFolderCheck();
-            if (_page == "setup")
-                foreach (var refresh in _setupRefreshers) refresh();
         }
 
         // GPL-3.0 section 7(b): the attributions the included works ask to keep (CREDITS.md, NOTICE).
@@ -2305,20 +2271,9 @@ namespace GameLauncher
             new[] { "particle_quality", "medium" }
         };
 
-        private static readonly string[][] InitialSettings = GameProfile(false)
+        private static readonly string[][] InitialSettings = GameProfile(true)
             .Concat(BaseSettings).GroupBy(pair => pair[0]).Select(group => group.First()).ToArray();
 
-        private string RecommendedValue(string key)
-        {
-            if (key == "hudless_fg" && (Get("no_frame_gen") == "1" || Get("frame_generation") == "off")) return "0";
-            if (key == "hudless_fg") return "1";
-            foreach (var pair in InitialSettings)
-                if (string.Equals(pair[0], key, StringComparison.OrdinalIgnoreCase))
-                    return pair[1] == Opts.InGame ? null : pair[1];
-            return null;
-        }
-
-        // A console's title values and Kestrel's own defaults have different sources.
         private readonly Dictionary<string,string> _defaultsX = new Dictionary<string,string>();
         private readonly Dictionary<string,string> _defaultsS = new Dictionary<string,string>();
 
@@ -2332,8 +2287,6 @@ namespace GameLauncher
             _defaultsX["rt_lod_light_shadows"] = "off";
             _defaultsX["rt_dynamic_shadows"] = "on";
             _defaultsX["volumetrics_quality"] = "4";
-            _defaultsX["taa"] = "2";
-            _defaultsX["scaling_mode"] = "1/1";
             foreach (string profile in new[] { "x", "s" })
             {
                 var defaults = profile == "x" ? _defaultsX : _defaultsS;
@@ -2358,52 +2311,10 @@ namespace GameLauncher
             var defaults = Get("console") == "Xbox Series S" ? _defaultsS : _defaultsX;
             string field = null;
             foreach (var m in RtSettingMap) if (key == m[0]) field = m[1];
-            switch (key)
-            {
-                case "native_aa": field = "taa"; break;
-                case "upscaler": field = "scaling_mode"; break;
-                case "lod_scale": field = "lod_scale"; break;
-                case "small_cull": field = "small_cull_threshold"; break;
-                case "grass": field = "grass_lod"; break;
-                case "trees": field = "tree_quality"; break;
-                case "vehicle_bias": field = "vehicle_lod_bias"; break;
-                case "vehicle_hd": field = "vehicle_hd_count"; break;
-                case "vehicle_tex": field = "vehicle_max_texture_quality"; break;
-                case "particles": field = "particle_quality"; break;
-            }
             if (field == null) return null;
             string v;
             if (!defaults.TryGetValue(field, out v)) return "";
-            if (key == "native_aa") return v == "0" ? "Off" : "TAA (" + v + ")";
-            if (key == "upscaler") return "Scale " + v;
             return char.ToUpperInvariant(v[0]) + v.Substring(1);
-        }
-
-        // Mirrors Target::layer_default in larp-game and launcher-only controls.
-        private static string LayerDefault(string key)
-        {
-            switch (key)
-            {
-                case "upscaler": case "frame_generator": return "DLSS or FSR";
-                case "upscaler_mode": return "Performance";
-                case "texture_detail": return "Full";
-                case "exposure": return "0.0 EV";
-                case "neural_style": case "neural_preset": return "Auto";
-                case "neural_strength": return "1";
-                case "neural_card": return "AMD";
-                case "allow_rt": case "hudless_fg": case "neural_follow": return "On";
-                case "light_rt": case "no_frame_gen": case "neural": case "neural_sync":
-                case "sharpening": case "frame_generation": return "Off";
-                default: return null;
-            }
-        }
-
-        private string DefaultNote(string key)
-        {
-            string value = TitleDefault(key);
-            if (value != null) return value.Length == 0 ? "Game default after first run" : "Game default · " + value;
-            value = LayerDefault(key);
-            return value == null ? null : "Kestrel default · " + value;
         }
 
         private string DisplayChoiceLabel(Opt o, Choice c)
@@ -2412,7 +2323,7 @@ namespace GameLauncher
             {
                 string value = TitleDefault(o.Key);
                 if (o.Key == "upscaler") return "Auto (DLSS or FSR)";
-                if (value != null && RtSettingMap.Any(m => m[0] == o.Key))
+                if (value != null)
                     return value.Length == 0 ? "Game default" : "Default (" + value + ")";
                 return c.Label;
             }
@@ -2438,14 +2349,6 @@ namespace GameLauncher
             int rw = ((int)Math.Round(outW * scale) + 1) & ~1;
             int rh = ((int)Math.Round(outH * scale) + 1) & ~1;
             return c.Label + " (" + rw + "x" + rh + ")";
-        }
-
-        private static string ChoiceLabel(Opt o, string value)
-        {
-            if (o.Choices != null)
-                foreach (var c in o.Choices)
-                    if (string.Equals(c.Value, value, StringComparison.OrdinalIgnoreCase)) return c.Label;
-            return value;
         }
 
         private bool IsPresetApplied(string[][] preset)
@@ -3251,7 +3154,7 @@ namespace GameLauncher
 
         private static readonly Step[] Steps =
         {
-            new Step { Title = "Welcome", Intro = "Choose your game folder and check your resolution. New installations start with Game Default. Choose Next for advanced setup.", Keys = new[] { "game_dir" } },
+            new Step { Title = "Welcome", Intro = "Choose your game folder and check your resolution. New installations start with Game Default · Native. Choose Next for advanced setup.", Keys = new[] { "game_dir" } },
             new Step { Title = "Display", Intro = "How the game is shown on your screen.", Keys = new[] { "resolution", "display_mode", "fps", "vsync", "hdr" } },
             new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "native_aa", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
             new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads" } },
@@ -3263,7 +3166,6 @@ namespace GameLauncher
         {
             _warnings = null;
             _folderCheck = null;
-            _setupRefreshers.Clear();
             var page = new Grid();
             
             page.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(200, 9, 9, 12)) });
