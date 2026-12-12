@@ -415,6 +415,7 @@ pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    startup: bool,
 ) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
@@ -432,9 +433,14 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 4;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if startup {
+            crate::startup::inspect(f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
+        }
+        if !startup || wanted(frame) {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }

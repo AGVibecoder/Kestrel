@@ -820,7 +820,10 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        if larp_gpu::startup::confirm(blocked || !keys.is_empty() || pads.iter().flatten().any(PadState::pressed)) {
+            typed.buttons |= A;
+        }
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {

@@ -13,6 +13,7 @@ using System.Windows.Threading;
 namespace GameLauncher {
  public partial class LauncherWindow {
     StartupArt _loading;
+    bool _restoreAfterPlay;
     static bool Wide(string resolution){
         var m=Regex.Match(resolution??"",@"^(\d{3,5})\s*[x×]\s*(\d{3,5})$",RegexOptions.IgnoreCase);
         if(m.Success)return int.Parse(m.Groups[1].Value)*9>int.Parse(m.Groups[2].Value)*16;
@@ -22,15 +23,71 @@ namespace GameLauncher {
         if(!Wide(Get("resolution"))||Get("hor_plus")=="1")return false;
         _s["hor_plus"]="1";return true;
     }
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool SetProp(IntPtr hwnd,string key,IntPtr value);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr RemoveProp(IntPtr hwnd,string key);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     void StartArtwork(Process proc){
+        // Keep the WebView attached to the same HWND throughout Play.
+        var shell=(Grid)Content;
+        var side=(DockPanel)_radio.Parent;
+        var main=((DockPanel)side.Parent).Children.OfType<Viewbox>().Single();
+        var buttons=shell.Children[1];
+        var bounds=new Rect(Left,Top,Width,Height);
+        var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
         try {
             var art=new StartupArt(Wide(Get("resolution")),proc.Id);
+            var home=(DockPanel)_musicControls.Parent;
+            var controls=new Viewbox{StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Left};
+            var strip=new Border{Child=controls,Height=56,VerticalAlignment=VerticalAlignment.Bottom,
+                Margin=new Thickness(40,0,40,13),CornerRadius=new CornerRadius(17),Background=Pal.B("#D00B071A")};
+            strip.PreviewMouseUp+=delegate{
+                Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(delegate{
+                    if(_loading!=art||GetForegroundWindow()!=hwnd||proc.HasExited)return;
+                    proc.Refresh();
+                    var game=proc.MainWindowHandle;
+                    if(game!=IntPtr.Zero)SetForegroundWindow(game);
+                }));
+            };
             _loading=art;
-            art.Closed+=delegate{if(_loading==art)_loading=null;};
-            art.Show();
-        }catch(Exception){if(_loading!=null)_loading.Close();_loading=null;}
+            art.Ended+=delegate{
+                RemoveProp(hwnd,"Kestrel.AutoPlayer");
+                controls.Child=null;
+                if(_musicControls.Parent==null)home.Children.Insert(0,_musicControls);
+                _loading=null;
+                Topmost=false;
+                if(_running!=null&&!proc.HasExited){
+                    _restoreAfterPlay=true;
+                    WindowState=WindowState.Minimized;
+                }
+                shell.Children.Remove(art);
+                buttons.Visibility=main.Visibility=Visibility.Visible;
+                foreach(UIElement item in side.Children)item.Visibility=Visibility.Visible;
+                side.VerticalAlignment=VerticalAlignment.Stretch;
+                side.Margin=new Thickness(0);
+                Left=bounds.Left;Top=bounds.Top;Width=bounds.Width;Height=bounds.Height;
+                UpdatePlayback();
+            };
+            home.Children.Remove(_musicControls);
+            controls.Child=_musicControls;
+            art.Children.Add(strip);
+            shell.Children.Insert(0,art);
+            buttons.Visibility=main.Visibility=Visibility.Collapsed;
+            foreach(UIElement item in side.Children)if(item!=_radio)item.Visibility=Visibility.Collapsed;
+            side.VerticalAlignment=VerticalAlignment.Bottom;
+            side.Margin=new Thickness(0,0,48,155);
+            Left=Top=0;Width=SystemParameters.PrimaryScreenWidth;Height=SystemParameters.PrimaryScreenHeight;
+            Topmost=true;
+            SetProp(hwnd,"Kestrel.AutoPlayer",new IntPtr(proc.Id));
+        }catch(Exception){if(_loading!=null)_loading.Close();}
     }
-    internal sealed class StartupArt:Window {
+    internal sealed class StartupArt:Grid {
+        public event Action Ended;
+        public void Close(){
+            _ending=true;_timer.Stop();_clock.Stop();
+            _picture.Source=null;_fade.Source=null;
+            var ended=Ended;Ended=null;if(ended!=null)ended();
+        }
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr handle,out uint pid);
         readonly int _pid,_ownerPid;
@@ -48,26 +105,28 @@ namespace GameLauncher {
             var suffix=wide?"_ultrawide.jpg":"_landscape.jpg";
             var random=new Random();
             _pictures=typeof(StartupArt).Assembly.GetManifestResourceNames().Where(x=>x.StartsWith("scene.")&&x.EndsWith(suffix)).OrderBy(x=>random.Next()).Select(x=>x.Substring(6)).ToArray();
-            WindowStyle=WindowStyle.None;ResizeMode=ResizeMode.NoResize;ShowActivated=false;ShowInTaskbar=false;
-            WindowStartupLocation=WindowStartupLocation.Manual;Left=Top=0;Width=SystemParameters.PrimaryScreenWidth;Height=SystemParameters.PrimaryScreenHeight;
-            Background=Brushes.Black;Topmost=true;
-            var grid=new Grid{ClipToBounds=true};
+            Background=Brushes.Black;ClipToBounds=true;
+            var grid=this;
             _picture.Source=Scene(_pictures[0]);grid.Children.Add(_picture);grid.Children.Add(_fade);
             grid.Children.Add(new Border{VerticalAlignment=VerticalAlignment.Bottom,Height=195,Background=new LinearGradientBrush(Pal.Col("#00060917"),Pal.Col("#EE060914"),90)});
-            var footer=new DockPanel{Margin=new Thickness(52,0,52,36),VerticalAlignment=VerticalAlignment.Bottom};
+            var footer=new DockPanel{Margin=new Thickness(52,0,52,84),VerticalAlignment=VerticalAlignment.Bottom};
             var skip=new TextBlock{Text="Show game  ›",Foreground=Pal.Text,FontSize=15,VerticalAlignment=VerticalAlignment.Center,Cursor=System.Windows.Input.Cursors.Hand,Padding=new Thickness(14)};
-            skip.MouseLeftButtonUp+=delegate{Finish();};DockPanel.SetDock(skip,Dock.Right);footer.Children.Add(skip);
+            skip.MouseLeftButtonUp+=delegate{Close();};DockPanel.SetDock(skip,Dock.Right);footer.Children.Add(skip);
             var col=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
             _caption.Text="Starting game";col.Children.Add(_caption);
             col.Children.Add(new Border{Width=78,Height=3,HorizontalAlignment=HorizontalAlignment.Left,Background=SunsetBrush(),Margin=new Thickness(0,10,0,0)});
-            footer.Children.Add(col);grid.Children.Add(footer);Content=grid;
+            footer.Children.Add(col);grid.Children.Add(footer);
             KeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Escape)Finish();};
             Loaded+=delegate{_clock.Start();_timer.Start();};
-            Closed+=delegate{_timer.Stop();_clock.Stop();_picture.Source=null;_fade.Source=null;};
+
             _timer.Tick+=delegate{
                 double t=_clock.Elapsed.TotalSeconds;
                 uint front;GetWindowThreadProcessId(GetForegroundWindow(),out front);
-                if(t>120||(t>1&&front!=0&&front!=_pid&&front!=_ownerPid)){Close();return;}
+                if(t>1&&front!=0&&front!=_pid&&front!=_ownerPid){Close();return;}
+                if(_promptAt>0&&t-_promptAt>5){
+                    _caption.Text="If needed, press ✕ / A for Player    ·    Show game for account selection";
+                    _promptAt=0;
+                }
                 if(t-_last<9)return;
                 _last=t;
                 try{
@@ -79,14 +138,25 @@ namespace GameLauncher {
                 }catch(Exception){Finish();}
             };
         }
+        double _promptAt;
         internal static bool Ready(string line){
-            return line.Contains("pipelines: every queued one is made, the title gets its input")||
-                line.Contains("pipelines: no thread for their progress")||line.Contains("pipelines: the title's render phases are built")||
-                line.Contains("pipelines: preload done, leaving");
+            return line.TrimEnd().EndsWith("kestrel startup: gameplay presented",StringComparison.Ordinal);
         }
         public void Observe(string line){
             if(_ending)return;
-            if(Ready(line)){Finish();return;}
+            if(Ready(line)||line.Contains(" ERROR ")||line.Contains("panicked at")||
+                line.Contains("frame_game_state_ingame_tick_q")&&line.Contains(" WARN ")||
+                line.Contains("frame_render_phases_create")&&line.Contains(" WARN ")){Finish();return;}
+            if(line.Contains("the title gets its input")||line.Contains("pipelines: no thread for their progress")){
+                _caption.Text="Starting Player    ·    Show game to choose an account";
+                _promptAt=_clock.Elapsed.TotalSeconds;
+            }
+            if(line.Contains("kestrel startup: manual Player confirmation")){
+                _promptAt=0;_caption.Text="Press ✕ / A for Player    ·    Show game to choose an account";
+            }
+            if(line.Contains("kestrel startup: confirming Player")||line.Contains("the title's render phases are built")){
+                _promptAt=0;_caption.Text="Loading the world";
+            }
             if(line.Contains("pipelines: those of the title"))_caption.Text="Preparing shaders and pipelines";
             if(line.Contains("being made)")){
                 var m=Regex.Match(line,@"\((\d+) being made\)");
@@ -98,7 +168,7 @@ namespace GameLauncher {
         void Finish(){
             if(_ending)return;_ending=true;_timer.Stop();
             var outFade=new System.Windows.Media.Animation.DoubleAnimation(1,0,TimeSpan.FromMilliseconds(350));
-            outFade.Completed+=delegate{if(IsVisible)Close();};
+            outFade.Completed+=delegate{Close();};
             BeginAnimation(OpacityProperty,outFade);
         }
     }

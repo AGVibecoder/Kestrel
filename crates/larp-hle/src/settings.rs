@@ -202,7 +202,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let value = match s.target {
         // The title's detail options (untested page): one of the option's
         // own values, by its text (as 0.85 or high).
-        Target::Field { .. } if matches!(s.page, larp_game::settings::Page::Untested) => {
+        Target::Field { .. } if matches!(s.key, "scaling_mode" | "taa") || matches!(s.page, larp_game::settings::Page::Untested) => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         Target::UpscalerScale => {

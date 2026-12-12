@@ -4,28 +4,41 @@
 <style>body{margin:0;background:#100b18;color:white;font:14px system-ui}#player{display:grid;place-items:center;width:100vw;height:100vh;border:0}</style>
 <div id="player">Connecting to YouTube…</div>
 <script>
-const ids=["xAgUYyosqVM", "5dPwBWvmcbQ", "hYvK824FQK8", "H3Aay-47ZT0", "Vb8V7o5TUyg", "eqQRPRcoIYo", "OJLnmTRMNF0", "yIu66zFBAl0", "3Ev1PQEm7ns", "joMjcNtxuTU", "1T6dmk9rMOU", "2FRnfzphm8s", "76R2Q9vObqI", "gYFKjHQyZzQ"];
+const ids=["7yJEkQmXVNM", "xAgUYyosqVM", "5dPwBWvmcbQ", "hYvK824FQK8", "H3Aay-47ZT0", "Vb8V7o5TUyg", "eqQRPRcoIYo", "OJLnmTRMNF0", "yIu66zFBAl0", "joMjcNtxuTU", "1T6dmk9rMOU", "2FRnfzphm8s", "76R2Q9vObqI", "gYFKjHQyZzQ"];
 const send=value=>window.chrome.webview.postMessage(value);
 let player, ready=false, index=0, volume=40, muted=false, wanted=false;
 function levels(){
+  // YouTube can restore a nonzero level on unMute, even at slider zero.
+  const silent=muted||volume===0;
+  if(silent)player.mute();
   player.setVolume(volume);
-  if(muted)player.mute();else player.unMute();
+  if(!silent&&player.isMuted()){
+    player.unMute();
+    player.setVolume(volume);
+  }
 }
 function update(i,v,m,play){
   const changed=index!==i;
-  index=i;volume=v;muted=m;wanted=play;
+  const starting=play&&!wanted;
+  index=i;volume=Math.max(0,Math.min(100,Math.round(Number(v)||0)));muted=m;wanted=play;
   if(!ready)return;
-  levels();
-  if(changed)player.loadVideoById(ids[index]);
-  if(play)player.playVideo();else player.pauseVideo();
+  if(changed){
+    player.mute();
+    player.setVolume(volume);
+    player.loadVideoById(ids[index]);
+  }else{
+    levels();
+  }
+  if(!play)player.pauseVideo();
+  else if(starting&&!changed)player.playVideo();
 }
 function onYouTubeIframeAPIReady(){
   player=new YT.Player('player',{width:'100%',height:'100%',videoId:ids[index],
     playerVars:{origin:location.origin,playsinline:1,controls:1},
     events:{
-      onReady:()=>{ready=true;send('ready')},
+      onReady:()=>{player.mute();player.setVolume(volume);ready=true;send('ready')},
       onStateChange:e=>{
-        if(e.data===1)send('playing');
+        if(e.data===1){levels();send('playing');}
         if(e.data===2)send('paused');
         if(e.data===0)send('ended');
       },

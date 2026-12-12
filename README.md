@@ -1,4 +1,4 @@
-# Kestrel 1.3.10.7
+# Kestrel 2.0.0.8
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
@@ -6,7 +6,7 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 1.3.10.7 |
+| Component | Recommended for Kestrel 2.0.0.8 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -30,7 +30,7 @@ These are recommended hardware targets. Minimum specs and performance at each re
 
 **Start with Recommended AMD and check your resolution.** On a fresh install, Kestrel applies this preset automatically. After selecting your game folder, most players only need to confirm that **Resolution** matches their display.
 
-Upgrading keeps your saved settings. To apply the preset, open **Graphics → Quick presets → Recommended AMD**. Your selected resolution stays the same.
+Upgrading keeps your saved settings. To apply the preset, open **Settings → Graphics → Quick presets → Recommended AMD**. Your selected resolution stays the same.
 
 | Setting | Recommended value |
 |---|---|
@@ -59,7 +59,7 @@ Upgrading keeps your saved settings. To apply the preset, open **Graphics → Qu
 
 Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Applying the preset leaves these two switches unchanged.
 
-**Prefer full-resolution rendering?** Choose **No FG / No upscaling**. It keeps the other Recommended settings, disables frame generation and requests 1:1 rendering with anti-aliasing. The overlay can show **FSR Native** because FSR still handles anti-aliasing. This mode needs more VRAM than FSR Quality.
+**Prefer full-resolution rendering?** Choose **No FG / No upscaling**. This requests 1:1 rendering and disables frame generation. Under Native anti-aliasing, choose Off or TAA. Expect higher GPU and memory use than FSR Quality.
 
 </details>
 
@@ -72,17 +72,20 @@ Leave room for the Windows pagefile and shader cache.
 - Use **Check for updates** to check GitHub. Click the offered version to download the installer. Close any running game first.
 - Imported builds run separately. Use trusted sources and back up any saves in an imported folder before removing it.
 
-## Changes in 1.3.10.7
+## Changes in 2.0.0.8
 
-- Redesigned launcher with a K intro, eight backgrounds, ultrawide startup art, rounded controls, simplified setup and a separate build library.
-- Docked YouTube queue with 14 tracks, starting with Tom Petty’s *Love Is a Long Road* at 40% by default. Playback depends on availability and autoplay permissions. Pause and hide closes the player. Streaming stops during gameplay.
-- Revised F1 settings and F2/F3 performance displays. Added performance setting conflict handling and a native-resolution preset.
+- **Settings** now groups Graphics, Performance and Controls under one top-level tab.
+- The loading slideshow keeps the launcher's music controls available until the gameplay handoff. Startup skips the intro and can confirm the recognized Player prompt. Use **Show game** if manual input is needed.
+- The 14-track queue opens with **RHYNO** by Travis Scott, followed by **Love Is a Long Road**. New installs start at 40/100. Zero mutes playback. Volume is reapplied on track changes. YouTube chooses quality automatically and requires internet access and WebView2.
+- **Upscaler Off** requests 1:1 rendering, bypasses the external upscaler and disables frame generation. Choose **Off** or **TAA** separately under Native anti-aliasing. Native rendering can increase GPU load and VRAM use.
+- **RT Parallel BLAS** enables **RT Narrow Barriers**. Turning the barriers off disables parallel BLAS. The launcher resolves conflicts between full shader preloading and chunk loading, links Atlas texture ranking to the Mid-Layer budget and disables alias sharing.
+
 - Native FP16 capability detection and shader optimization work adapted from **SASKOMANDO / SAS Launcher**. **ciips** is credited for **Atlas**. See [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE) for upstream details.
 - Verified launcher playback, preset values and render-size calculations. Full gameplay stability and performance across Radeon models remain unverified. No FPS gain is guaranteed.
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 1.3.10.7`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [test notes](docs/1.3.10-test.md) for profiling guidance.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.0.0.8`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.0 notes](docs/2.0.md) for rendering and startup details.
 
 
 ## Transferring Your Savefile
@@ -135,7 +138,7 @@ Below is a complete breakdown of everything built and shipped across Kestrel rel
 
 ### `v1.3.5` — High-FPS Engine Baseline & Streamlined Launcher Status
 - **Proven GPU Optimization Set:** Standardizes on the stable copy-batching, command-list reuse, view-mirror, bounded COM reaper, heap-coalescing, buffer-diffing, and fast heap table optimizations alongside AMD `amdxc64` breakable-glass prepass crash workarounds (`cad3ecfdcdcf2a7d`, `c44d456efa392666`, `7c211406742534b3`, `45085b01e7d5df28`, `172d48ae3eaae23d`, `decc0096116eda8a`, `a607c07b0b5ec3d2`, `5719d91b18ebbaf3`, `1359414a20b4d2e0`, `634c4ccb899b5dc1`, `cfa3e580d1e9b7dd`, `359a2b2b47e5556a`, `d63ea63c1dde50d1`).
-- **Streamlined Live Overlay & Preset Defaults:** Concise F1/F2 live status bar, Ultrawide Hor+ and uncapped FPS defaults on Recommended/High FPS presets, built-in savefile transfer with automatic backup, and top-right **Check for Updates**.
+- **Streamlined Live Overlay & Preset Defaults:** Concise F1/F2 live status bar, Ultrawide Hor+ and uncapped FPS defaults on Recommended/High FPS presets, built-in savefile transfer with automatic backup, and **Check for Updates**.
 
 ### `v1.3.8` — Cross-CPU Portability & RDNA 2 / 3 / 4 Crash Resolution
 - **Portable `x86-64` Release Compilation (`.cargo/config.toml`):** Removed `-C target-cpu=native` so compiled binaries run across all user CPUs without AVX-512/host-ISA `0xC0000005` crashes.

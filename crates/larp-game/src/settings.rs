@@ -519,7 +519,7 @@ pub const SETTINGS: &[Setting] = &[
             c("29/30", 10.0),
         ],
         when: When::Reset,
-        env: None,
+        env: Some("KESTREL_TITLE_SCALE"),
     },
     Setting {
         key: "taa",
@@ -530,7 +530,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x4CC, Kind::I32),
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
-        env: None,
+        env: Some("KESTREL_TITLE_TAA"),
     },
     Setting {
         key: "motion_blur",

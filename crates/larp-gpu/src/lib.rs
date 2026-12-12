@@ -59,6 +59,7 @@ pub mod fsr;
 mod fsrfg;
 mod mvfg;
 pub mod capture;
+pub mod startup;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

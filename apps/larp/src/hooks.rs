@@ -1004,6 +1004,7 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    larp_hle::startup::phases_complete();
     result
 }
 
@@ -1037,6 +1038,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
+    larp_hle::startup::game_tick();
     result
 }
 
@@ -1678,9 +1680,7 @@ static PLAYER: std::sync::OnceLock<(larp_game::hooks::Viewports, larp_game::hook
 /// the camera's speed (`larp_game::hooks::VehicleGuess`). Called four times
 /// a second on the chunk loader's thread; every read is of the title's
 /// globals in its mapped image.
-fn player_at() -> Option<([f32; 3], bool)> {
-    static GUESS: std::sync::Mutex<Option<(std::time::Instant, larp_game::hooks::VehicleGuess)>> =
-        std::sync::Mutex::new(None);
+fn player_camera_view() -> Option<([f32; 3], [f32; 3])> {
     let (v, p, base) = PLAYER.get()?;
     // SAFETY: the title's globals in its mapped image (the index bounded so
     // that the record read is inside the table); torn values are refused
@@ -1709,6 +1709,13 @@ fn player_at() -> Option<([f32; 3], bool)> {
     {
         return None;
     }
+    Some((at, back))
+}
+
+fn player_at() -> Option<([f32; 3], bool)> {
+    static GUESS: std::sync::Mutex<Option<(std::time::Instant, larp_game::hooks::VehicleGuess)>> =
+        std::sync::Mutex::new(None);
+    let (at, _) = player_camera_view()?;
     let mut guess = GUESS.lock().unwrap_or_else(|e| e.into_inner());
     let (t0, guess) = guess.get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
     let car = guess.update(t0.elapsed().as_secs_f64(), at);
@@ -2119,10 +2126,10 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// among them the frame-rate cap of `LARP_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
-pub fn settings(blake3_hex: &str, base: usize) {
+pub fn settings(blake3_hex: &str, base: usize) -> bool {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
-        return;
+        return false;
     };
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
@@ -2133,7 +2140,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
         Err(e) => {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
-            return;
+            return false;
         }
     }
     let f = &m.needs_update;
@@ -2162,6 +2169,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    true
 }
 
 /// The title's camera selector as it was, the accessor of the object that

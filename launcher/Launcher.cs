@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v1.3.10.7";
+        public const string Version = "v2.0.0.8";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -103,7 +103,6 @@ namespace GameLauncher
             Add("console", "Console profile", Kind.Choice, "Xbox Series X",
                 "Which console the game believes it runs on. Series S uses lighter settings in the game itself.",
                 C("Series X", "Xbox Series X"), C("Series S", "Xbox Series S"));
-            Toggle("skip_intro", "Skip intro videos", true, "Starts straight at the title screen.");
 
             // Display
             Add("resolution", "Resolution", Kind.Choice, "Title Default",
@@ -125,8 +124,11 @@ namespace GameLauncher
 
             // Graphics
             Add("upscaler", "Upscaler", Kind.Choice, InGame,
-                "Off renders at full resolution with native anti-aliasing. AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
-                G(), C("AMD FSR", "fsr"), C("Off (Native AA)", "off"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
+                "Off requests 1:1 with your Native AA choice. Game Default uses the game’s 2/3 scale. AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
+                G(), C("AMD FSR", "fsr"), C("Off · 1:1", "off"), C("Game Default · 67%", "game"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
+            Add("native_aa", "Native anti-aliasing", Kind.Choice, "off",
+                "Used only with Upscaler Off. Off disables temporal AA. TAA uses the game’s own temporal anti-aliasing.",
+                C("Off", "off"), C("TAA", "taa"));
             Add("upscaler_mode", "Upscaler quality", Kind.Choice, InGame,
                 "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
                 G(), C("Native", "native"), C("Ultra quality", "ultra quality"), C("Quality", "quality"),
@@ -223,14 +225,18 @@ namespace GameLauncher
             AtlasToggle("scoped_copy_barrier", false);
             AtlasToggle("deep_barriers", true);
             AtlasToggle("copy_batch_barriers", true);
-            AtlasToggle("rt_narrow_barriers", false);
-            AtlasToggle("rt_parallel_blas", true);
+            AtlasKeys.Add("rt_narrow_barriers");
+            Toggle("rt_narrow_barriers", "RT Narrow Barriers", false,
+                "Uses scoped ray tracing build barriers. Turning this off also turns off Parallel BLAS.");
+            AtlasKeys.Add("rt_parallel_blas");
+            Toggle("rt_parallel_blas", "RT Parallel BLAS", false,
+                "Allows independent ray tracing structures to build in parallel. Enables Ray tracing and RT Narrow Barriers.");
             AtlasToggle("smart_split", true);
             AtlasKeys.Add("chunks_atlas");
             Add("chunks_atlas", "Atlas pipeline tables", Kind.Choice, "0", "On and Atlas only enable Chunks and switch Compile all to Standard. Atlas only ignores learned cells.", C("Off", "0"), C("On", "1"), C("Atlas only", "only"));
             AtlasKeys.Add("chunks_max");
             AtlasKeys.Add("tex_atlas");
-            Add("tex_atlas", "Atlas texture map", Kind.Choice, "auto", "Use the bundled texture map when the Mid-Layer budget is enabled.", C("Automatic", "auto"), C("On", "1"), C("Off", "0"));
+            Add("tex_atlas", "Atlas texture map", Kind.Choice, "auto", "On enables the Mid-Layer budget for texture ranking. Automatic follows the budget switch.", C("Automatic", "auto"), C("On", "1"), C("Off", "0"));
             Add("chunks_max", "Chunk pipeline limit", Kind.Text, "8000", "Maximum pipelines prepared for nearby cells.");
             Add("pipeline_mode", "Shader compiling", Kind.Choice, "compile-all",
                 "Compile all keeps known pipelines in memory and turns off Chunks, Release distant chunks and Atlas pipeline tables. New content can introduce new pipelines. " +
@@ -296,7 +302,7 @@ namespace GameLauncher
             Toggle("diag_log", "Diagnostic log", false, "Writes logs\\diag-*.log: one line a second and every hitch.");
             Toggle("diag_frames", "Diagnostic log: every frame", false, "A line for every frame in the diagnostic log.");
             Toggle("cpu_profile", "CPU profile", false, "Writes where CPU time goes into the diagnostic log every 30 seconds. Costs a few % of one core.");
-            Add("overrides", "Extra launch variables", Kind.Text, "", "KEY=VALUE; KEY2=VALUE2. Applied last. Full preload takes priority over Chunks and extended barrier modes override basic modes.");
+            Add("overrides", "Extra launch variables", Kind.Text, "", "KEY=VALUE; KEY2=VALUE2. Performance rules still apply. Parallel BLAS enables RT Narrow Barriers. Alias sharing stays disabled.");
         }
     }
 
@@ -341,6 +347,21 @@ namespace GameLauncher
             Action<string, string> put = (k, v) => {
                 if (get(k) != v) { settings[k] = v; dirty = true; }
             };
+            // A direct click takes priority. A saved RT-off profile must stay RT-off.
+            if ((changed == "rt_parallel_blas" || changed == "rt_narrow_barriers") && get(changed) == "1")
+                put("allow_rt", "1");
+            if (get("allow_rt") == "0") {
+                put("rt_narrow_barriers", "0");
+                put("rt_parallel_blas", "0");
+            } else if (get("rt_parallel_blas") == "1" && get("rt_narrow_barriers") == "0") {
+                if (changed == "rt_narrow_barriers") put("rt_parallel_blas", "0");
+                else put("rt_narrow_barriers", "1");
+            }
+            // Only the Mid-Layer ranker consumes the Atlas texture map.
+            if (get("tex_atlas") == "1" && get("midlayer_budget") != "1") {
+                if (changed == "midlayer_budget") put("tex_atlas", "auto");
+                else put("midlayer_budget", "1");
+            }
             bool child = (changed == "chunks_atlas" && get("chunks_atlas") != "0")
                       || (changed == "chunks_release" && get("chunks_release") == "1");
             if (child && get("chunks") != "1") {
@@ -368,8 +389,19 @@ namespace GameLauncher
         {
             Func<string, bool> on = k => {
                 string v = (env["LARP_" + k] ?? "").Trim();
-                return v == "1" || v == "on";
+                return v == "1" || v.Equals("on", StringComparison.OrdinalIgnoreCase);
             };
+            // Reconcile custom overrides after they have been merged into the launch environment.
+            env["LARP_ALIAS_SHARE"] = "0";
+            string noRt = (env["LARP_NO_RT"] ?? "").Trim().ToLowerInvariant();
+            if (on("NO_RT") || noRt == "true" || noRt == "yes") {
+                env["LARP_RT_PARALLEL_BLAS"] = "0";
+                env["LARP_RT_NARROW_BARRIERS"] = "0";
+            } else if (on("RT_PARALLEL_BLAS")) {
+                env["LARP_RT_NARROW_BARRIERS"] = "1";
+            }
+            if (on("TEX_ATLAS") || env["LARP_TEX_ATLAS"] == "true")
+                env["LARP_MIDLAYER_BUDGET"] = "1";
             if (preloadOnly || on("PRELOAD") || on("PIPELINE_KEEP_ALL") || on("PIPELINE_BUILD_ALL"))
                 env["LARP_CHUNKS"] = "0";
             if (!on("CHUNKS")) {
@@ -382,6 +414,7 @@ namespace GameLauncher
             string[] keys = { "PIPELINE_KEEP_ALL", "PIPELINE_BUILD_ALL", "PIPELINE_USED_ONLY",
                 "CHUNKS", "CHUNKS_RELEASE", "CHUNKS_ACTIVE", "CHUNKS_ATLAS", "CHUNKS_LEAD",
                 "COMPUTE_CHAIN", "COMPUTE_CHAIN_TEX", "BARRIER_COALESCE", "SYNC_AFTER_COMPUTE",
+                "RT_NARROW_BARRIERS", "RT_PARALLEL_BLAS", "ALIAS_SHARE",
                 "SHADER_D2", "MIDLAYER_BUDGET", "TEX_LINKS", "NATIVE_F16", "FAST_PERMUTE" };
             return "Performance settings: " + string.Join(" ", keys.Select(k =>
                 k + "=" + (env["LARP_" + k] == null ? "auto" :
@@ -554,7 +587,7 @@ namespace GameLauncher
                         string k = line.Substring(0, eq).Trim().ToLowerInvariant();
                         string v = line.Substring(eq + 1).Trim();
                         if (k == "keep_pipelines") { if (v == "1") _s["pipeline_mode"] = "compile-all"; continue; }
-                        if (k == "game_dir") continue;
+                        if (k == "game_dir" || k == "skip_intro") continue;
                         Opt o;
                         _s[k] = Opts.ByKey.TryGetValue(k, out o) ? Normalize(o, v) : v;
                     }
@@ -762,7 +795,7 @@ namespace GameLauncher
             list.Add(new[] { "Resolution", Label("resolution") });
             list.Add(new[] { "Display", Label("display_mode") });
             string up = Get("upscaler");
-            list.Add(new[] { "Upscaler", up == Opts.InGame ? "Set in game" : Label("upscaler") + (up == "off" ? "" : "  " + Label("upscaler_mode")) });
+            list.Add(new[] { "Upscaler", up == Opts.InGame ? "Set in game" : Label("upscaler") + ((up == "off" || up == "game") ? "" : "  " + Label("upscaler_mode")) });
             list.Add(new[] { "Frame gen", Label("frame_generation") });
             list.Add(new[] { "Shaders", Label("pipeline_mode") });
             return list;
@@ -833,9 +866,9 @@ namespace GameLauncher
         {
             switch (tab)
             {
-                case "game": return new[] { "game_dir", "console", "skip_intro" };
+                case "game": return new[] { "game_dir", "console" };
                 case "display": return new[] { "resolution", "display_mode", "fps", "vsync", "hor_plus", "hdr" };
-                case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "no_frame_gen", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
+                case "graphics": return new[] { "upscaler", "native_aa", "upscaler_mode", "sharpening", "no_frame_gen", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
                 case "performance": return new[] { "pipeline_mode", "preload_threads", "pipeline_wait", "stream_budget",
@@ -856,7 +889,7 @@ namespace GameLauncher
                 case "high_fps_detail": return "World detail (less CPU work in busy scenes)";
                 case "upscaler": return "Upscaling and frame generation";
                 case "pipeline_mode": return "Shaders";
-                case "native_f16": return "Shader performance (1.3.10)";
+                case "native_f16": return "Shader performance";
                 case "shader_loop_exit": return "Atlas Package (Atlas, Mid-Layer, Loom)";
                 case "fsr_dir": return "Runtime folders";
                 case "diag_log": return "Diagnostics";
@@ -1798,7 +1831,7 @@ namespace GameLauncher
                 if (fgOn)
                 {
                     if (Get("no_frame_gen") == "1") { _s["no_frame_gen"] = "0"; needRefresh = true; }
-                    if (Get("upscaler") == "off") { _s["upscaler"] = "fsr"; needRefresh = true; }
+                    if ((Get("upscaler") == "off" || Get("upscaler") == "game")) { _s["upscaler"] = "fsr"; needRefresh = true; }
                     if ((fg == "3x" || fg == "4x") && (Get("frame_generator") == "fsr" || Get("frame_generator") == "ditto"))
                     {
                         _s["frame_generator"] = "mvfg";
@@ -1829,7 +1862,7 @@ namespace GameLauncher
             }
             else if (key == "upscaler")
             {
-                if (Get("upscaler") == "off")
+                if ((Get("upscaler") == "off" || Get("upscaler") == "game"))
                 {
                     string fg = Get("frame_generation");
                     if (fg == "2x" || fg == "3x" || fg == "4x") { _s["frame_generation"] = "off"; needRefresh = true; }
@@ -1843,7 +1876,7 @@ namespace GameLauncher
                 string nr = Get("neural");
                 if (nr != Opts.InGame && nr != "off")
                 {
-                    if (Get("upscaler") == "off") { _s["upscaler"] = "fsr"; needRefresh = true; }
+                    if ((Get("upscaler") == "off" || Get("upscaler") == "game")) { _s["upscaler"] = "fsr"; needRefresh = true; }
                     if (Get("neural_card") == "nvidia") { _s["neural_card"] = "amd"; needRefresh = true; }
                     if (needRefresh) SaveSettings();
                 }
@@ -1956,12 +1989,12 @@ namespace GameLauncher
             var lines = new List<string>();
             if ((count == "3x" || count == "4x") && (gen == "fsr" || gen == "ditto"))
                 lines.Add("AMD FSR frame generation makes one frame between two real ones, so " + count + " runs as 2x. Pick the built-in generator for 3x or 4x.");
-            if (fgOn && up == "off")
+            if (fgOn && (up == "off" || up == "game"))
                 lines.Add("Frame generation needs an upscaler on (AMD FSR at native is fine).");
             if (fgOn && gen == "dlss")
                 lines.Add("DLSS frame generation needs an NVIDIA card; on AMD pick AMD FSR or the built-in generator.");
             string nr = Get("neural");
-            if (nr != Opts.InGame && nr != "off" && up == "off")
+            if (nr != Opts.InGame && nr != "off" && (up == "off" || up == "game"))
                 lines.Add("Neural rendering needs an upscaler on.");
             if (Get("no_frame_gen") == "1")
                 lines.Add("No Frame Gen is ON: all frame generation hooks, MVFG shaders, and HUDless capture are completely disabled (0 FG).");
@@ -2521,7 +2554,7 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = nativeOn ? "Full resolution with native AA. Frame generation disabled." : activeCustom != null
+                Text = nativeOn ? "Full resolution with your native AA choice. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
                     : (tinkerOn
                         ? "Tinker in-game active (all in-game F10 graphics & draw settings unlocked as Set in game, FPS cap Off, Compile all)."
@@ -3030,8 +3063,8 @@ namespace GameLauncher
         {
             new Step { Title = "Welcome", Intro = "Choose your game folder and check your resolution. Recommended settings are ready on first launch. Choose Next for advanced setup.", Keys = new[] { "game_dir" } },
             new Step { Title = "Display", Intro = "How the game is shown on your screen.", Keys = new[] { "resolution", "display_mode", "fps", "vsync", "hor_plus", "hdr" } },
-            new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
-            new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads", "skip_intro" } },
+            new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "native_aa", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
+            new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads" } },
             new Step { Title = "Controls", Intro = "How you play.", Keys = new[] { "controls", "prompts", "direct_mouse", "mouse_sens" } },
             new Step { Title = "Ready", Intro = "Your settings are saved. Press Play to start.", Keys = new string[0] }
         };
@@ -3091,7 +3124,7 @@ namespace GameLauncher
                 rows.Children.Add(FolderCheck());
                 rows.Children.Add(SettingRow(Opts.Get("resolution"), true));
                 rows.Children.Add(RecommendedCard());
-                rows.Children.Add(PresetCard("No FG / No upscaling", "Recommended settings at 100% render resolution with native AA. Frame generation disabled.", "Use native", IsPresetApplied(NoScaling), delegate { ApplyNoScaling(); }, new Thickness(14, 10, 10, 0)));
+                rows.Children.Add(PresetCard("No FG / No upscaling", "Recommended settings at 100% render resolution with your native AA choice. Frame generation disabled.", "Use native", IsPresetApplied(NoScaling), delegate { ApplyNoScaling(); }, new Thickness(14, 10, 10, 0)));
                 rows.Children.Add(HighFpsCard());
                 rows.Children.Add(TinkerInGameCard());
             }
@@ -3252,8 +3285,7 @@ namespace GameLauncher
             args.Append("run \"").Append(System.IO.Path.Combine(gameDir, Brand.TitleExe)).Append("\" --execute");
             if (Get("console").IndexOf("Series S", StringComparison.OrdinalIgnoreCase) >= 0) args.Append(" --console series-s");
             if (budget.Length > 0 && !budget.Equals("default", StringComparison.OrdinalIgnoreCase)) args.Append(" --stream-budget ").Append(budget);
-            args.Append(" --");
-            if (Get("skip_intro") == "1") args.Append(" -skipToIIS");
+            args.Append(" -- -skipToIIS");
 
             var psi = new ProcessStartInfo
             {
@@ -3289,7 +3321,6 @@ namespace GameLauncher
             if (res != "Title Default") env["LARP_RESOLUTION"] = res;
             env["LARP_PRELOAD_THREADS"] = Get("preload_threads");
             env["LARP_FG_HUDLESS"] = Get("hudless_fg") == "1" ? "1" : "0";
-            if (Get("skip_intro") == "1") env["LARP_SKIP_INTRO"] = "1";
             if (Get("pipeline_wait") == "1") env["LARP_PIPELINE_WAIT_MS"] = "8";
             if (Get("hdr") == "1") env["LARP_HDR"] = "1";
             if (Get("vsync") == "1") env["LARP_VSYNC"] = "1";
@@ -3309,18 +3340,12 @@ namespace GameLauncher
                 if (Get(key) == "auto") env.Remove(variable);
                 else env[variable] = Get(key);
             }
-            if (Get("chunks") == "1" || Get("midlayer_budget") == "1" || Get("tex_links") == "1" || Get("tex_atlas") == "1")
-            {
-                try { SeedAtlasTables(System.IO.Path.Combine(cacheDir, "pipelines")); }
-                catch (Exception ex) { ShowStatus("Cannot prepare Atlas tables: " + ex.Message, Pal.Red); return; }
-            }
-
             SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
-            string upMode = Get("upscaler") == "off" ? "native" : Get("upscaler_mode");
+            string upMode = (Get("upscaler") == "off" || Get("upscaler") == "game") ? "native" : Get("upscaler_mode");
             if (!string.IsNullOrEmpty(upMode) && upMode != Opts.InGame)
                 env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(upMode);
             SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
-            if (Get("no_frame_gen") == "1" || Get("upscaler") == "off")
+            if (Get("no_frame_gen") == "1" || (Get("upscaler") == "off" || Get("upscaler") == "game"))
             {
                 env["LARP_NO_FRAME_GEN"] = "1";
                 env["LARP_FRAME_GENERATION"] = "off";
@@ -3406,6 +3431,14 @@ namespace GameLauncher
             env["LARP_DATA_DIR"] = dataDir;
             preNote += "Build: " + ("Kestrel " + Brand.Version) + Environment.NewLine;
             preNote += PerformanceRules.Prepare(env, preloadOnly);
+            env["LARP_SKIP_INTRO"] = "1";
+            ConfigureNative(env, Get("upscaler"), Get("native_aa"));
+            if (env["LARP_CHUNKS"] == "1" || env["LARP_MIDLAYER_BUDGET"] == "1" || env["LARP_TEX_LINKS"] == "1")
+            {
+                try { SeedAtlasTables(System.IO.Path.Combine(cacheDir, "pipelines")); }
+                catch (Exception ex) { ShowStatus("Cannot prepare Atlas tables: " + ex.Message, Pal.Red); return; }
+            }
+
             try
             {
                 File.WriteAllText(_logFile,
@@ -3413,6 +3446,8 @@ namespace GameLauncher
                     preNote + "Command: " + _appExe + " " + psi.Arguments + Environment.NewLine, new UTF8Encoding(false));
 
                 var lockedBefore = LockedAmdCacheFiles();
+                psi.EnvironmentVariables.Remove("KESTREL_STARTUP_HWND");
+                if (!preloadOnly) psi.EnvironmentVariables["KESTREL_STARTUP_HWND"] = new WindowInteropHelper(this).Handle.ToInt64().ToString();
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
                 proc.OutputDataReceived += (s, e) => AppendLogLine(e.Data);
                 proc.ErrorDataReceived += (s, e) => AppendLogLine(e.Data);
@@ -3422,7 +3457,10 @@ namespace GameLauncher
                     try { code = proc.ExitCode; } catch { }
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
-                        if(_loading!=null)_loading.Close(); _running = null; UpdatePlayback();
+                        if(_loading!=null)_loading.Close();
+                        _running = null;
+                        if(_restoreAfterPlay){_restoreAfterPlay=false;WindowState=WindowState.Normal;}
+                        UpdatePlayback();
                         bool wasBuilding = _buildingCache;
                         _buildingCache = false;
                         ShowStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
@@ -3432,7 +3470,7 @@ namespace GameLauncher
                 proc.Start();
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
-                _running = proc; UpdatePlayback(); if(!preloadOnly)StartArtwork(proc);
+                _running = proc; if(!preloadOnly)StartArtwork(proc); UpdatePlayback();
                 _buildingCache = preloadOnly;
                 WatchAmdCache(proc, lockedBefore);
                 ShowStatus(preloadOnly ? "Building the shader cache: it closes by itself when done" : "Running", Pal.Text);
@@ -3968,6 +4006,20 @@ namespace GameLauncher
         }
 
         // ---------------------------------------------------------------- GitHub auto-updater
+
+        internal static void ConfigureNative(System.Collections.Specialized.StringDictionary env, string mode, string aa)
+        {
+            env.Remove("KESTREL_TITLE_SCALE");
+            env.Remove("KESTREL_TITLE_TAA");
+            if (mode != "off" && mode != "game") return;
+            env["LARP_UPSCALER"] = "off";
+            env.Remove("LARP_UPSCALER_SCALE");
+            env["KESTREL_TITLE_SCALE"] = mode == "game" ? "2/3" : "1/1";
+            env["KESTREL_TITLE_TAA"] = mode == "game" || aa == "taa" ? "1" : "0";
+            env["LARP_FRAME_GENERATION"] = "off";
+            env["LARP_NO_FRAME_GEN"] = "1";
+            env["LARP_NEURAL"] = "off";
+        }
 
         private static string UpscalerScaleValue(string mode)
         {

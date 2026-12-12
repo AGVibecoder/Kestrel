@@ -317,15 +317,15 @@ pub(crate) fn copy_batch_barriers() -> bool {
 #[inline]
 pub(crate) fn rt_narrow_barriers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_off(&ON, "LARP_RT_NARROW_BARRIERS", "Loom C44 enhanced RT build barriers + narrow copy/instance barriers")
+    rt_parallel_blas() || env_bool_off(&ON, "LARP_RT_NARROW_BARRIERS", "Loom C44 enhanced RT build barriers + narrow copy/instance barriers")
 }
 
-/// Loom C50A/C66/C67A `LARP_RT_PARALLEL_BLAS` (on; only with [`rt_narrow_barriers`]): deferred
+/// Loom C50A/C66/C67A `LARP_RT_PARALLEL_BLAS` (off; enables [`rt_narrow_barriers`]): deferred
 /// post-build barriers so disjoint same-level structure batches overlap.
 #[inline]
 pub(crate) fn rt_parallel_blas() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_RT_PARALLEL_BLAS", "Loom C50A parallel RT BLAS build & deferred RT barriers")
+    env_bool_off(&ON, "LARP_RT_PARALLEL_BLAS", "Loom C50A parallel RT BLAS build & deferred RT barriers")
 }
 
 /// Loom C53 `LARP_SMART_SPLIT` (on): resolution-aware indirect split & clamp elision.
@@ -333,4 +333,9 @@ pub(crate) fn rt_parallel_blas() -> bool {
 pub(crate) fn smart_split() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_SMART_SPLIT", "Loom C53 resolution-aware indirect split & clamp elision")
+}
+#[test]
+fn parallel_blas_requires_narrow_barriers() {
+    assert!(!rt_parallel_blas() || rt_narrow_barriers());
+    assert!(!crate::cardmem::share_pool());
 }

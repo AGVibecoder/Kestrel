@@ -7,8 +7,8 @@ using Microsoft.Web.WebView2.Wpf;
 
 namespace GameLauncher {
  public partial class LauncherWindow {
-    static readonly string[] Tracks={"Love Is a Long Road","Flower in a Hurricane","Starting from Zero","Hot Together","My Only Vice","Go Easy","The Night’s Coming","Speedboat Sunset","RHYNO","That’s It","Let’s Rock","Bigger","Macacoa 2000","Getaway Driver"};
-    static readonly string[] Artists={"Tom Petty","Justice feat. Tame Impala, SZA & King Gizzard & The Lizard Wizard","Justice feat. Michael McDonald","The Pointer Sisters","Justice feat. The Weeknd","Dua Lipa","Justice feat. Djo","Justice","Travis Scott","Yung Lean feat. Future & Metro Boomin","Kodak Black & Don Toliver","Burna Boy","Rauw Alejandro","Justice"};
+    static readonly string[] Tracks={"RHYNO", "Love Is a Long Road", "Flower in a Hurricane", "Starting from Zero", "Hot Together", "My Only Vice", "Go Easy", "The Night’s Coming", "Speedboat Sunset", "That’s It", "Let’s Rock", "Bigger", "Macacoa 2000", "Getaway Driver"};
+    static readonly string[] Artists={"Travis Scott", "Tom Petty", "Justice feat. Tame Impala, SZA & King Gizzard & The Lizard Wizard", "Justice feat. Michael McDonald", "The Pointer Sisters", "Justice feat. The Weeknd", "Dua Lipa", "Justice feat. Djo", "Justice", "Yung Lean feat. Future & Metro Boomin", "Kodak Black & Don Toliver", "Burna Boy", "Rauw Alejandro", "Justice"};
     readonly System.Collections.Generic.List<TextBlock> _songs=new System.Collections.Generic.List<TextBlock>();
     const string PlayerUrl="https://com.agvibecoder.kestrel/index.html";
     WebView2 _web;
@@ -16,9 +16,10 @@ namespace GameLauncher {
     bool _online=true, _ready, _want=true;
     int _index, _level=40;
     bool _muted;
-    bool RadioAllowed {get{return IsLoaded && WindowState!=WindowState.Minimized && _running==null && _otherProcess==null;}}
+    bool RadioAllowed {get{return IsLoaded && WindowState!=WindowState.Minimized && (_running==null || _loading!=null) && _otherProcess==null;}}
 
     void FitShell(bool show){
+        if(_loading!=null)return;
         var area=SystemParameters.WorkArea;
         double side=show?384:0;
         double scale=Math.Min(1,Math.Min((area.Width-side)/1180,area.Height/720));

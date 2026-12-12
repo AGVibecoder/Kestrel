@@ -2,7 +2,7 @@
 ;   /DStage=<folder with the files to install> /DTag=v1.1 /DNumVersion=1.1.0.0 /DOutDir=... /DOutName=...
 ; Files are installed as they are; settings, saves and caches are never part of it.
 
-#define Product "Kestrel 1.3.10"
+#define Product "Kestrel 2.0"
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"
 

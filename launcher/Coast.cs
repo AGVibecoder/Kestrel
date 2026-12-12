@@ -30,14 +30,12 @@ namespace GameLauncher {
         brand.Children.Add(Heading("KESTREL",23));
         brand.Children.Add(new TextBlock{Text=Brand.Version,FontSize=11,FontFamily=Pal.Semi,Foreground=Pal.Text});
         nav.Children.Add(brand);
-        foreach(string name in new[]{"Launcher","Graphics","Performance","Controls","Builds","Setup","Tools"}){
+        foreach(string name in new[]{"Launcher","Settings","Builds","Setup","Tools"}){
             string key=name.ToLowerInvariant();
             var tab=new Border{CornerRadius=new CornerRadius(9),Tag=key,Padding=new Thickness(14,10,14,10),BorderThickness=new Thickness(0,0,0,3),Cursor=Cursors.Hand,Background=Brushes.Transparent,VerticalAlignment=VerticalAlignment.Center,Child=new TextBlock{Text=name,FontFamily=Pal.Semi,FontSize=15}};
             tab.MouseEnter+=delegate{tab.Background=Pal.B("#44221937");};tab.MouseLeave+=delegate{tab.Background=Brushes.Transparent;};
             tab.MouseLeftButtonUp+=delegate{
-                if(key=="launcher")Show("play");
-                else if(key=="setup"||key=="builds"||key=="tools")Show(key);
-                else{_settingsTab=key;Show("settings");}
+                Show(key=="launcher"?"play":key);
             };
             nav.Children.Add(tab);_navItems.Add(tab);
         }
@@ -60,7 +58,7 @@ namespace GameLauncher {
     void Show(string page){
         if(page!="builds"&&page!="tools"&&page!="setup"&&Get("setup_done")!="1")page="setup";
         _page=page;
-        var active=page=="settings"?_settingsTab:page=="play"?"launcher":page;
+        var active=page=="play"?"launcher":page;
         Title=Brand.Name+"   /   "+(page=="builds"?"Builds":Brand.Version);
         foreach(var n in _navItems){
             bool on=(string)n.Tag==active;
@@ -125,27 +123,29 @@ namespace GameLauncher {
     bool _playing;
     TextBlock _song,_pause;
     void PlayTrack(int step){
-        if(_running!=null||_otherProcess!=null)return;if(_online){_index=(_index+step+Tracks.Length)%Tracks.Length;StartRadio();return;}
+        if((_running!=null&&_loading==null)||_otherProcess!=null)return;if(_online){_index=(_index+step+Tracks.Length)%Tracks.Length;StartRadio();return;}
+        if(_playlist.Length==0)return;
         _track=(_track+step+_playlist.Length)%_playlist.Length;
         _song.Text=System.IO.Path.GetFileNameWithoutExtension(_playlist[_track]);_song.ToolTip=_song.Text;
         _music.Open(new Uri(_playlist[_track]));_music.Volume=_level/100.0;_music.IsMuted=_muted;_music.Play();_playing=true;_pause.Text="Ⅱ";
     }
     void SelectMusic(){
-        if(_running!=null||_otherProcess!=null)return;
+        if((_running!=null&&_loading==null)||_otherProcess!=null)return;
         var picker=new Microsoft.Win32.OpenFileDialog{Multiselect=true,Filter="Music|*.mp3;*.wav;*.wma;*.m4a",Title="Choose songs for your play queue"};
-        if(picker.ShowDialog(this)!=true)return;
+        if(picker.ShowDialog(this)!=true||(_running!=null&&_loading==null)||_otherProcess!=null)return;
         StopRadio();_online=false;_playlist=picker.FileNames;_track=0;
         File.WriteAllLines(System.IO.Path.Combine(_appDir,"music-queue.txt"),_playlist);
         PlayTrack(0);
     }
+    StackPanel _musicControls;
     UIElement MusicBar(){
         var bar=new DockPanel{Height=56,VerticalAlignment=VerticalAlignment.Bottom,Margin=new Thickness(40,0,40,13),Background=Pal.B("#D00B071A"),LastChildFill=false};
         RoundClip(bar,17);
         var row=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(22,0,0,0),VerticalAlignment=VerticalAlignment.Center};
-        bar.Children.Add(row);
-        _song=TextButton("♫   Love Is a Long Road",delegate{StartRadio();});_song.Width=208;_song.TextTrimming=TextTrimming.CharacterEllipsis;_song.Foreground=Pal.Text;row.Children.Add(_song);
+        _musicControls=row;bar.Children.Add(row);
+        _song=TextButton("♫   "+Tracks[0],delegate{StartRadio();});_song.Width=208;_song.TextTrimming=TextTrimming.CharacterEllipsis;_song.Foreground=Pal.Text;row.Children.Add(_song);
         row.Children.Add(TextButton("◀◀",delegate{PlayTrack(-1);}));
-        _pause=TextButton("▶",delegate{if(_running!=null||_otherProcess!=null)return;if(_online){if(_web==null)StartRadio();else{_want=!_want;SyncRadio();}return;}if(_playing){_music.Pause();_pause.Text="▶";_playing=false;}else if(_music.Source==null)PlayTrack(0);else{_music.Play();_pause.Text="Ⅱ";_playing=true;}});
+        _pause=TextButton("▶",delegate{if((_running!=null&&_loading==null)||_otherProcess!=null)return;if(_online){if(_web==null)StartRadio();else{_want=!_want;SyncRadio();}return;}if(_playing){_music.Pause();_pause.Text="▶";_playing=false;}else if(_music.Source==null)PlayTrack(0);else{_music.Play();_pause.Text="Ⅱ";_playing=true;}});
         _pause.Margin=new Thickness(16,0,16,0);row.Children.Add(_pause);
         row.Children.Add(TextButton("▶▶",delegate{PlayTrack(1);}));
         var mute=TextButton("Mute",delegate{});mute.Margin=new Thickness(24,0,5,0);mute.Width=53;row.Children.Add(mute);
@@ -194,7 +194,7 @@ namespace GameLauncher {
         if(_online){
             if(!RadioAllowed&&_web!=null){_resumeMusic=_want;StopRadio();}
             else if(RadioAllowed&&_resumeMusic){_resumeMusic=false;StartRadio();}
-        }else if(game&&_playing){
+        }else if(game&&_loading==null&&_playing){
             _music.Pause();_resumeMusic=true;_playing=false;_pause.Text="▶";
         }else if(!game&&_resumeMusic){
             _resumeMusic=false;_music.Play();_playing=true;_pause.Text="Ⅱ";

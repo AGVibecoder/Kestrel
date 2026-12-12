@@ -81,7 +81,9 @@ pub fn live_status() -> (&'static str, String, String, String) {
     let (ow, oh) = output_size();
     let out_str = format!("{ow}x{oh}");
     let (up_name, up_mode) = crate::dlss::active_upscaler_label();
-    let up_str = if crate::dlss::answers() {
+    let up_str = if let Some(scale) = crate::dlss::title_scale() {
+        if scale == "1/1" { format!("Native ({ow}x{oh})") } else { "Game 2/3".to_owned() }
+    } else if crate::dlss::answers() {
         let (rw, rh) = crate::dlss::render_size(ow as i32, oh as i32);
         format!("{up_name} {up_mode} ({rw}x{rh})")
     } else {

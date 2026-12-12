@@ -135,7 +135,21 @@ fn asked_upscaler() -> u32 {
     }
 }
 
+/// Only the launcher explicitly selects a title render path at startup.
+pub fn title_scale() -> Option<&'static str> {
+    static SCALE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *SCALE.get_or_init(|| match std::env::var("KESTREL_TITLE_SCALE").as_deref() {
+        Ok("1/1") => Some("1/1"),
+        Ok("2/3") => Some("2/3"),
+        _ => None,
+    })
+}
+
 fn asked_for() -> u64 {
+    if let Some(scale) = title_scale() {
+        let ratio = if scale == "1/1" { 1.0_f32 } else { 2.0 / 3.0 };
+        return u64::from(ratio.to_bits()) | u64::from(OWN) << UPSCALER_SHIFT;
+    }
     if ASKED_UPSCALER.load(Relaxed) == OWN {
         // Use the packaged AA pass without any spatial scaling. Ignore stale quality modes.
         let aa = [FSR, DLSS].into_iter().find(|&u| ready(u)).unwrap_or(OWN);

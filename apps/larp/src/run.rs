@@ -226,7 +226,9 @@ pub fn run(
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
+    let settings_ready = crate::hooks::settings(&hash, image.base());
+    anyhow::ensure!(settings_ready || larp_hle::dlss::title_scale().is_none(),
+        "Cannot apply the requested title render scale on this game build");
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The pipeline chunk loader's player position (`LARP_CHUNKS`; Atlas Package v2.2).
@@ -315,6 +317,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    if let Some(scale) = dlss::title_scale() {
+        println!("render         game path {scale}, external upscalers disabled");
+        return Ok(());
+    }
     let native = std::env::var("LARP_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off") || v.trim()=="0");
     let not_used = |why: &str| {
         println!("dlss           not used: {why}");
