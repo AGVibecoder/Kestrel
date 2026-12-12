@@ -7059,8 +7059,8 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let bounded = if let Some(((_, n), _)) = &parts {
+                crate::indirect::bound_split(list, (&args.buffer, offset), *n)
             } else {
                 Some((args.buffer.clone(), offset))
             };

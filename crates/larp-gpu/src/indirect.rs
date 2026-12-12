@@ -52,7 +52,7 @@ cbuffer Record : register(b0) {
     uint records;
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
+    // written as (has_count >> 8) records of at most 65,535 groups in x each. Bit 3:
     // the check below.
     uint has_count;
     // (In the check: the program's tag.)
@@ -69,7 +69,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -102,6 +101,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    uint parts = has_count >> 8u;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -139,7 +139,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        if (split && g.y <= 1u && g.z <= 1u && given.x <= parts * 65535u) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
@@ -250,7 +250,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -402,14 +402,17 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+// Cover 5120x2160 final gather (345,600 groups). Keep the existing
+// content-dependent shadow dispatch limit independent of screen size.
+const SPLIT: u32 = (320u32 * 135 * 8).div_ceil(PART);
+const CONTENT_PARTS: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
+/// device-local scratch buffer ([`record_clamp_at`]): `parts`
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
@@ -417,13 +420,16 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), parts: u32) -> Option<(ID3D12Resource, u64)> {
+    if !(2..=SPLIT).contains(&parts) {
+        return None;
+    }
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | (parts << 8)).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -463,7 +469,7 @@ enum OverKind {
     Tile8x8,
     /// 8 groups per 16x16 screen tile: 65,280 at 1080p, 115,200 at 1440p, 259,200 at 2160p.
     FinalGather16x16x8,
-    /// By scene content, not screen tiles: always the full [`SPLIT`].
+    /// By scene content, not screen tiles: retain [`CONTENT_PARTS`].
     ByContent,
 }
 
@@ -505,11 +511,9 @@ const OVER: &[(&str, OverKind)] = &[
 /// (C53) The [`PART`]-group parts `kind` needs at `width` x `height`, at most
 /// [`SPLIT`] (1: no split, no clamp).
 fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
-    if width == 0 || height == 0 {
-        return SPLIT;
-    }
     let most = match kind {
-        OverKind::ByContent => return SPLIT,
+        OverKind::ByContent => return CONTENT_PARTS,
+        _ if width == 0 || height == 0 => return SPLIT,
         OverKind::Tile8x8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
         OverKind::FinalGather16x16x8 => u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8,
     };
@@ -524,7 +528,7 @@ fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
 pub(crate) fn split_parts(hash: &str) -> Option<u32> {
     let at = OVER.binary_search_by_key(&hash, |&(h, _)| h).ok()?;
     if !crate::perf_flags::smart_split() {
-        return Some(SPLIT);
+        return Some(split_parts_for(OVER[at].1, 0, 0));
     }
     let size = OUTPUT_SIZE.load(std::sync::atomic::Ordering::Relaxed);
     let n = split_parts_for(OVER[at].1, (size >> 32) as u32, size as u32);
@@ -532,8 +536,9 @@ pub(crate) fn split_parts(hash: &str) -> Option<u32> {
         SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
-    if n < SPLIT {
-        SMART_SPLIT_STATS[1].fetch_add(u64::from(SPLIT - n), std::sync::atomic::Ordering::Relaxed);
+    let limit = split_parts_for(OVER[at].1, 0, 0);
+    if n < limit {
+        SMART_SPLIT_STATS[1].fetch_add(u64::from(limit - n), std::sync::atomic::Ordering::Relaxed);
     }
     Some(n)
 }
@@ -827,7 +832,7 @@ mod smart_split_tests {
         // An unknown size and programs bounded by content: every part.
         assert_eq!(split_parts_for(OverKind::Tile8x8, 0, 0), SPLIT);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 0, 0), SPLIT);
-        assert_eq!(split_parts_for(OverKind::ByContent, 1920, 1080), SPLIT);
+        assert_eq!(split_parts_for(OverKind::ByContent, 1920, 1080), 2);
         // 720p and 1080p: one part (32,400 and 65,280 groups).
         assert_eq!(split_parts_for(OverKind::Tile8x8, 1280, 720), 1);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1280, 720), 1);
@@ -836,9 +841,13 @@ mod smart_split_tests {
         // 1440p: 57,600 in one part; the final gather's 115,200 in two.
         assert_eq!(split_parts_for(OverKind::Tile8x8, 2560, 1440), 1);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2560, 1440), 2);
-        // 2160p and 5120x1440: two (at most `SPLIT`).
+        // Full screens previously truncated to a single 65,535-group dispatch.
+        for (w, h, parts) in [(3440, 1440, 3), (5120, 1440, 4), (5120, 2160, 6)] {
+            assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, w, h), parts);
+        }
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 2160), 3);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 3840, 2160), 2);
-        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), SPLIT.min(4));
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
         // Never more parts than the clamp writes.
         for (w, h) in [(7680, 4320), (u32::MAX, u32::MAX)] {
