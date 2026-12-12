@@ -90,16 +90,24 @@ pub(crate) fn sample(hwnd: HWND) -> bool {
     }
     g.last = Some(Instant::now());
     g.game = hwnd.0 as usize;
-    g.attempts += 1;
-    if g.attempts > 20 || std::env::var_os("KESTREL_STARTUP_HWND").is_none() {
-        if g.attempts > 20 {
-            tracing::info!("kestrel startup: manual Player confirmation");
-        }
+    if std::env::var_os("KESTREL_STARTUP_HWND").is_none() {
         DONE.store(true, Ordering::Release);
         return false;
     }
-    if !allowed(g.game) || crate::overlay::shown() {
+    let foreground = allowed(g.game);
+    eligible(&mut g, foreground)
+}
+
+fn eligible(g: &mut Gate, foreground: bool) -> bool {
+    if !foreground {
         g.matched = false;
+        return false;
+    }
+    // Only spend attempts on eligible foreground frames. Alt+Tab may last minutes.
+    g.attempts += 1;
+    if g.attempts > 40 {
+        tracing::info!("kestrel startup: manual Player confirmation");
+        DONE.store(true, Ordering::Release);
         return false;
     }
     true
@@ -122,7 +130,7 @@ pub fn confirm(busy: bool) -> bool {
     let mut g = GATE.lock().unwrap();
     if !DONE.load(Ordering::Acquire)
         && !busy
-        && !crate::overlay::shown()
+        // busy includes the interactive settings menu. A passive FPS panel is fine.
         && allowed(g.game)
         && g.last
             .is_some_and(|t| t.elapsed() < Duration::from_millis(800))
@@ -135,7 +143,11 @@ pub fn confirm(busy: bool) -> bool {
             return true;
         }
     }
-    DONE.store(true, Ordering::Release);
+    // Lost focus or busy before the pulse? Require two fresh prompt frames.
+    if g.down.is_some() {
+        DONE.store(true, Ordering::Release);
+    }
+    g.matched = false;
     ARMED.store(false, Ordering::Release);
     false
 }
@@ -196,6 +208,17 @@ fn player(w: usize, h: usize, pitch: usize, rows: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_time_never_spends_player_attempts() {
+        let mut g = Gate { last: None, attempts: 0, matched: true, down: None, game: 1 };
+        for _ in 0..500 {
+            assert!(!eligible(&mut g, false));
+        }
+        assert!(!g.matched);
+        assert!(eligible(&mut g, true));
+        assert_eq!(g.attempts, 1);
+    }
 
     #[test]
     fn only_a_complete_prompt_matches() {

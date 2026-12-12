@@ -27,6 +27,16 @@ namespace GameLauncher {
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr RemoveProp(IntPtr hwnd,string key);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    void FocusLoadingGame(StartupArt art){
+        var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        var proc=_running;
+        if(_loading!=art||proc==null||GetForegroundWindow()!=hwnd)return;
+        try{
+            proc.Refresh();
+            var game=proc.MainWindowHandle;
+            if(game!=IntPtr.Zero&&game!=hwnd&&GetForegroundWindow()==hwnd)SetForegroundWindow(game);
+        }catch(InvalidOperationException){}
+    }
     void StartArtwork(Process proc){
         // Keep the WebView attached to the same HWND throughout Play.
         var shell=(Grid)Content;
@@ -122,10 +132,17 @@ namespace GameLauncher {
             _timer.Tick+=delegate{
                 double t=_clock.Elapsed.TotalSeconds;
                 uint front;GetWindowThreadProcessId(GetForegroundWindow(),out front);
-                if(t>1&&front!=0&&front!=_pid&&front!=_ownerPid){Close();return;}
-                if(_promptAt>0&&t-_promptAt>5){
-                    _caption.Text="If needed, press ✕ / A for Player    ·    Show game for account selection";
-                    _promptAt=0;
+                // Keep the session and its Player permission alive across Alt+Tab.
+                var window=Window.GetWindow(this);
+                if(t>1&&front!=0&&window!=null){
+                    bool ours=front==_pid||front==_ownerPid;
+                    if(window.Topmost!=ours)window.Topmost=ours;
+                    if(ours&&window.WindowState==WindowState.Minimized)window.WindowState=WindowState.Normal;
+                    if(front==_ownerPid&&_starting&&MouseFree()&&t>=_focusAfter){
+                        _focusAfter=t+1;
+                        var owner=window as LauncherWindow;
+                        if(owner!=null)owner.FocusLoadingGame(this);
+                    }
                 }
                 if(t-_last<9)return;
                 _last=t;
@@ -138,7 +155,11 @@ namespace GameLauncher {
                 }catch(Exception){Finish();}
             };
         }
-        double _promptAt;
+        bool _starting;
+        double _focusAfter;
+        static bool MouseFree(){
+            return System.Windows.Input.Mouse.LeftButton==System.Windows.Input.MouseButtonState.Released;
+        }
         internal static bool Ready(string line){
             return line.TrimEnd().EndsWith("kestrel startup: gameplay presented",StringComparison.Ordinal);
         }
@@ -149,21 +170,17 @@ namespace GameLauncher {
                 line.Contains("frame_render_phases_create")&&line.Contains(" WARN ")){Finish();return;}
             if(line.Contains("the title gets its input")||line.Contains("pipelines: no thread for their progress")){
                 _caption.Text="Starting Player    ·    Show game to choose an account";
-                _promptAt=_clock.Elapsed.TotalSeconds;
+                _starting=true;
             }
             if(line.Contains("kestrel startup: manual Player confirmation")){
-                _promptAt=0;_caption.Text="Press ✕ / A for Player    ·    Show game to choose an account";
+                _starting=false;_caption.Text="Press ✕ / A for Player    ·    Show game to choose an account";
             }
             if(line.Contains("kestrel startup: confirming Player")||line.Contains("the title's render phases are built")){
-                _promptAt=0;_caption.Text="Loading the world";
+                _starting=false;_caption.Text="Loading the world";
             }
-            if(line.Contains("pipelines: those of the title"))_caption.Text="Preparing shaders and pipelines";
-            if(line.Contains("being made)")){
-                var m=Regex.Match(line,@"\((\d+) being made\)");
-                int left;
-                if(m.Success&&int.TryParse(m.Groups[1].Value,out left)&&left>0)
-                    _caption.Text="Preparing pipelines    ·    "+left.ToString("N0")+" pending";
-            }
+            const string prefix="kestrel preload: ";
+            int pos=line.IndexOf(prefix,StringComparison.Ordinal);
+            if(pos>=0)_caption.Text=line.Substring(pos+prefix.Length).Trim();
         }
         void Finish(){
             if(_ending)return;_ending=true;_timer.Stop();

@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v2.0.0.8";
+        public const string Version = "v2.0.0.9";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -3501,19 +3501,15 @@ namespace GameLauncher
                 lock (_logLock) File.AppendAllText(_logFile, line + Environment.NewLine, new UTF8Encoding(false));
                 string trimmed = line.Trim();
                 if (trimmed.Length == 0) return;
-                string left = null;
-                if (_buildingCache)
-                {
-                    var m = System.Text.RegularExpressions.Regex.Match(trimmed, @"\((\d+) being made\)");
-                    if (m.Success) left = m.Groups[1].Value;
-                }
                 // Drop the console's colour codes.
                 string plain = System.Text.RegularExpressions.Regex.Replace(trimmed, @"\x1b\[[0-9;]*m", "");
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if(_loading!=null)_loading.Observe(plain); _logTailText = plain;
                     if (_logTail != null) _logTail.Text = plain;
-                    if (left != null) ShowStatus("Building the shader cache: " + left + " left (closes by itself when done)", Pal.Text);
+                    const string prefix="kestrel preload: ";
+                    int pos=_buildingCache?plain.IndexOf(prefix,StringComparison.Ordinal):-1;
+                    if(pos>=0)ShowStatus(plain.Substring(pos+prefix.Length).Trim()+" (closes by itself when done)",Pal.Text);
                 }));
             }
             catch { }

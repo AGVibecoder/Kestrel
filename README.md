@@ -1,4 +1,4 @@
-# Kestrel 2.0.0.8
+# Kestrel 2.0.0.9
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
@@ -6,7 +6,7 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 2.0.0.8 |
+| Component | Recommended for Kestrel 2.0.0.9 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -72,6 +72,10 @@ Leave room for the Windows pagefile and shader cache.
 - Use **Check for updates** to check GitHub. Click the offered version to download the installer. Close any running game first.
 - Imported builds run separately. Use trusted sources and back up any saves in an imported folder before removing it.
 
+## Changes in 2.0.0.9
+
+Alt+Tab keeps the loading slideshow active. Return to the game to resume automatic Player confirmation. Both progress displays now share the same pipeline and shader record counts. Workers share a queue during shader preparation.
+
 ## Changes in 2.0.0.8
 
 - **Settings** now groups Graphics, Performance and Controls under one top-level tab.
@@ -85,7 +89,7 @@ Leave room for the Windows pagefile and shader cache.
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.0.0.8`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.0 notes](docs/2.0.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.0.0.9`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.0 notes](docs/2.0.md) for rendering and startup details.
 
 
 ## Transferring Your Savefile

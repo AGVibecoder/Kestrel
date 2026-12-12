@@ -1228,7 +1228,7 @@ fn progress() {
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64, bool)> = None;
+        let mut shown: Option<(u64, u64, String)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1267,9 +1267,28 @@ fn progress() {
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
-                shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+            if !hold && of < SHOWN_FROM { continue; }
+            let display = if hold && waiting == 0 {
+                let (file, done, total) = *super::ARCHIVE_PROGRESS.lock().unwrap();
+                if LISTED_QUEUED.load(Ordering::Acquire) {
+                    (0, 0, "Finishing preload".to_owned())
+                } else if file == 0 {
+                    (0, 0, "Listing pipelines".to_owned())
+                } else if total == 0 {
+                    (0, 0, format!("Scanning shader file {file}"))
+                } else {
+                    (done as u64, total as u64, format!("Shaders (file {file})"))
+                }
+            } else {
+                let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
+                (made, of, larp_core::i18n::text(key).to_string())
+            };
+            if shown.as_ref() != Some(&display) {
+                let (done, total, title) = &display;
+                let count = if *total == 0 { String::new() } else { format!("{done} / {total}") };
+                if hold { tracing::info!("kestrel preload: {title} {count}"); }
+                crate::overlay::show_at_top(progress_panel(*done, *total, title, count));
+                shown = Some(display);
             }
         }
     });
@@ -1280,14 +1299,11 @@ fn progress() {
 }
 
 /// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
+fn progress_panel(made: u64, of: u64, title: &str, count: String) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;
-    let key = if loading_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" };
-    let title = larp_core::i18n::text(key);
-    let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    let filled = if of == 0 { 0 } else { (made * u64::from(u16::MAX) / of) as u16 };
     Panel {
         columns: COLUMNS,
         rows: vec![
