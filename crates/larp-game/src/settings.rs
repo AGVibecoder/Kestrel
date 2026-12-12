@@ -228,6 +228,9 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
+/// graphics.taa is pinned off on every settings apply, including resets.
+pub const TITLE_TAA: Target = field(0x4CC, Kind::I32);
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -520,17 +523,6 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("KESTREL_TITLE_SCALE"),
-    },
-    Setting {
-        key: "taa",
-        page: Page::Picture,
-        label: "Temporal anti-aliasing",
-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on (1 is the title's default).",
-        // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
-        target: field(0x4CC, Kind::I32),
-        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
-        when: When::Reset,
-        env: Some("KESTREL_TITLE_TAA"),
     },
     Setting {
         key: "motion_blur",

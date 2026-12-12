@@ -518,24 +518,26 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
-        crate::dlssfg::dispatched(
-            list,
-            title_list,
-            &crate::dlssfg::Dispatched {
-                depth: named[1],
-                vectors: named[2],
-                render: title.render,
-                upscale: title.upscale,
-                vectors_scale: title.vectors_scale,
-                jitter: title.jitter,
-                reset: title.reset != 0,
-                planes: title.planes,
-                fov: title.fov,
-                depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-                vectors_jittered: ctx_flags & MV_JITTERED != 0,
-                vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
-            },
-        );
+        if !crate::dlssfg::hard_disabled() {
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: named[1],
+                    vectors: named[2],
+                    render: title.render,
+                    upscale: title.upscale,
+                    vectors_scale: title.vectors_scale,
+                    jitter: title.jitter,
+                    reset: title.reset != 0,
+                    planes: title.planes,
+                    fov: title.fov,
+                    depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx_flags & MV_JITTERED != 0,
+                    vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        }
     });
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);

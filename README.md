@@ -1,4 +1,4 @@
-# Kestrel 2.1
+# Kestrel 2.1.1
 
 **New installations start with Game Default · Native.** Confirm your display resolution for 1:1 rendering with upscaling, anti-aliasing and frame generation off.
 
@@ -8,7 +8,7 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 2.1 |
+| Component | Recommended for Kestrel 2.1.1 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -40,7 +40,6 @@ Choose your game folder and confirm the resolution. In borderless mode, match th
 | Frame rate cap, V-Sync and HDR | Off |
 | Ultrawide view (Hor+) | On automatically for resolutions wider than 16:9 |
 | Upscaler | Off (1:1) |
-| Native anti-aliasing | Off |
 | Frame generation | Off |
 | Keep the HUD sharp | Off |
 | Texture detail | Default (set in game) |
@@ -57,7 +56,7 @@ Choose your game folder and confirm the resolution. In borderless mode, match th
 
 Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Applying the preset leaves these two switches unchanged.
 
-For more FPS, try **High FPS**. For 2/3 scale with game TAA and frame generation off, choose **Game Default**.
+For more FPS, try **High FPS**. For 2/3 scale with frame generation off, choose **Game Default**.
 
 </details>
 
@@ -79,6 +78,12 @@ On the observed Series X profile, reflection quality shows **Default (Low)** whe
 ## Presets and display
 
 Quick presets and Setup list Game Default · Native, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Both native presets turn off Keep the HUD sharp. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
+
+## Native rendering and frame generation
+
+**Upscaler Off · 1:1** locks Upscaler quality to Native (100%). The launcher overrides saved quality values and requests 1/1 from the game. Kestrel also overrides the game's render-size callback when available. The game's temporal anti-aliasing stays disabled across all presets. **Game preset · 67%** intentionally uses 2/3 scale.
+
+**Frame generation Off** replaces the old No Frame Gen switch. It skips generator setup, HUD capture and generated-frame presentation, including when using FSR for upscaling. The generator and HUD options are disabled. To change frame generation while playing, choose Set in game before launch. Selecting a multiplier with the upscaler off enables FSR.
 
 ## Hor+ ultrawide lighting fix
 
@@ -119,7 +124,7 @@ Compile All still runs before gameplay when selected. Alias sharing stays disabl
 
 ## Changes in 2.0.0.11
 
-**Game Default** restores the game's graphics settings with 2/3 scaling and TAA. **Game Default · Native** restores the same settings at 1:1 with anti-aliasing off. Both disable frame generation, reset saved quality overrides including directional shadows and preserve the selected display resolution, FPS cap, controls and shader preparation settings.
+**Game Default** restores the game's graphics settings with 2/3 scaling. **Game Default · Native** restores the same settings at 1:1 with anti-aliasing off. Both disable frame generation, reset saved quality overrides including directional shadows and preserve the selected display resolution, FPS cap, controls and shader preparation settings.
 
 ## Changes in 2.0.0.10
 
@@ -134,7 +139,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 - **Settings** now groups Graphics, Performance and Controls under one top-level tab.
 - The loading slideshow keeps the launcher's music controls available until the gameplay handoff. Startup skips the intro and can confirm the recognized Player prompt. Use **Show game** if manual input is needed.
 - The 14-track queue opens with **RHYNO** by Travis Scott, followed by **Love Is a Long Road**. New installs start at 40/100. Zero mutes playback. Volume is reapplied on track changes. YouTube chooses quality automatically and requires internet access and WebView2.
-- **Upscaler Off** requests 1:1 rendering, bypasses the external upscaler and disables frame generation. Choose **Off** or **TAA** separately under Native anti-aliasing. Native rendering can increase GPU load and VRAM use.
+- **Upscaler Off** requests 1:1 rendering, bypasses the external upscaler and disables frame generation. Native rendering can increase GPU load and VRAM use.
 - **RT Parallel BLAS** enables **RT Narrow Barriers**. Turning the barriers off disables parallel BLAS. The launcher resolves conflicts between full shader preloading and chunk loading, links Atlas texture ranking to the Mid-Layer budget and disables alias sharing.
 
 - Native FP16 capability detection and shader optimization work adapted from **SASKOMANDO / SAS Launcher**. **ciips** is credited for **Atlas**. See [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE) for upstream details.
@@ -142,7 +147,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.0.5`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1 notes](docs/2.1.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.1.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1.1 notes](docs/2.1.md) for rendering and startup details.
 
 ## Transferring Your Savefile
 

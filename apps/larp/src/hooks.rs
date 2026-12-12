@@ -1773,6 +1773,14 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     let original: Original = unsafe { std::mem::transmute(FSR_RENDER_SIZE.load(Ordering::Acquire)) };
     original(fsr, width, height, out_width, out_height);
     let (w, h) = larp_hle::dlss::render_size(out_width, out_height);
+    if larp_hle::dlss::title_scale() == Some("1/1") {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            // SAFETY: the original just initialized these output parameters.
+            let (before_w, before_h) = unsafe { (width.read(), height.read()) };
+            println!("render         size callback {before_w}x{before_h} -> {w}x{h} (output {out_width}x{out_height})");
+        });
+    }
     // SAFETY: the two results the title's function has just written.
     unsafe {
         width.write(w);
@@ -1787,7 +1795,15 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    // The render size first: the path is not taken without it.
+    if !render_size_only(base, mode) {
+        return false;
+    }
+    pick_and_reset(base, mode)
+}
+
+/// Install only the size override for the native path. Leave the game's
+/// upscaler selection and FidelityFX imports untouched.
+pub fn render_size_only(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     let f = &mode.render_size;
     let entry = fsr_render_size as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
@@ -1803,6 +1819,10 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             return false;
         }
     }
+    true
+}
+
+fn pick_and_reset(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at

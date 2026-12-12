@@ -326,6 +326,12 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if let Some(scale) = dlss::title_scale() {
+        if scale == "1/1" {
+            let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+            if !mode.is_some_and(|m| crate::hooks::render_size_only(image.base(), &m)) {
+                println!("render         size override unavailable, only the game scale setting applies");
+            }
+        }
         println!("render         game path {scale}, external upscalers disabled");
         return Ok(());
     }
@@ -386,6 +392,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        if larp_hle::dlssfg::hard_disabled() {
+            println!("frame gen      off, skipping camera and generator setup");
+            return Ok(());
+        }
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it

@@ -1607,7 +1607,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        if !crate::dlssfg::hard_disabled() && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         let mut device: Option<ID3D12Device> = None;
@@ -9952,7 +9952,9 @@ impl Host {
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
-                crate::hudless::submitted(list.take_hudless());
+                if !crate::dlssfg::hard_disabled() {
+                    crate::hudless::submitted(list.take_hudless());
+                }
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -13820,8 +13822,10 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            if !crate::dlssfg::hard_disabled() {
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -13851,15 +13855,16 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let startup = crate::startup::sample(p.hwnd);
         let read_now = startup || crate::capture::wanted(frame) || crate::capture::listed(frame);
-        let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
-        if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
-        {
-            p.meter.frame(p.hwnd);
-            return Some(false);
+        let fg_enabled = !crate::dlssfg::hard_disabled();
+        let streamline = fg_enabled && crate::slfg::live();
+        if fg_enabled && !streamline {
+            let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+            if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
+                p.meter.frame(p.hwnd);
+                return Some(false);
+            }
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -14029,7 +14034,8 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let proxy = if crate::dlssfg::hard_disabled() { None } else { crate::slfg::swap_chain_factory(&factory) };
+            let proxied = proxy.map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
             let swap_chain = match proxied {

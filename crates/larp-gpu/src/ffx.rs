@@ -428,6 +428,9 @@ fn load(library: Library) -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     match library {
         Library::Amd => {
+            if crate::dlssfg::hard_disabled() {
+                return Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}"));
+            }
             let framegeneration = names(CREATE_FRAMEGENERATION);
             Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
         }

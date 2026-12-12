@@ -202,7 +202,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let value = match s.target {
         // The title's detail options (untested page): one of the option's
         // own values, by its text (as 0.85 or high).
-        Target::Field { .. } if matches!(s.key, "scaling_mode" | "taa") || matches!(s.page, larp_game::settings::Page::Untested) => {
+        Target::Field { .. } if s.key == "scaling_mode" || matches!(s.page, larp_game::settings::Page::Untested) => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         Target::UpscalerScale => {
@@ -498,6 +498,8 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
+        // Ignore retired values from older profiles.
+        if e.key == "taa" { continue; }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -812,7 +814,13 @@ pub unsafe fn applying(block: *mut u8) {
             tracing::warn!(%err, "could not save graphics defaults");
         }
     }
+    // SAFETY: the caller supplies the same writable graphics block as for
+    // the other title fields. Apply even when the game resets its settings.
+    unsafe { put(block, larp_game::settings::TITLE_TAA, 0.0) };
     let mut ours = Vec::new();
+    if first {
+        ours.push("taa 0 (forced off)".to_owned());
+    }
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {

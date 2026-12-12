@@ -10,7 +10,7 @@
 AppId={{966F07B2-3622-4467-AD18-21D87C36FA0A}
 AppName={#Product}
 AppVersion={#Tag}
-AppVerName={#Product} {#Tag}
+AppVerName=Kestrel {#Tag}
 AppPublisher={#Publisher}
 AppPublisherURL={#Url}
 AppSupportURL={#Url}
@@ -24,7 +24,7 @@ OutputDir={#OutDir}
 OutputBaseFilename={#OutName}
 SetupIconFile=..\launcher\launcher.ico
 UninstallDisplayIcon={app}\launcher.ico
-UninstallDisplayName={#Product}
+UninstallDisplayName=Kestrel {#Tag}
 LicenseFile=..\LICENSE
 ; The launcher writes its settings beside itself, so it goes in a folder the user owns.
 PrivilegesRequired=lowest
