@@ -94,6 +94,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// The nodes it may hold before it overflows: [`MAX_NODES`], or what
+    /// [`structure_sized`] asked for.
+    limit: usize,
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -130,6 +133,11 @@ impl Hasher for Fx {
 
 const TERMINAL: u32 = u32::MAX;
 const MAX_NODES: usize = 1 << 21;
+/// For [`structure_sized`]: nodes per pair of blocks. The ray-query sites' checks of
+/// `CS_TraceShadowRays_FullAdaptive` (`emit::sites`, 4 walks and their bodies in 1448 blocks)
+/// build about 4.65 per pair (9.7 million nodes); 8 leaves room for that, and a table only
+/// grows as far as its conditions need.
+const NODES_PER_BLOCK_PAIR: usize = 8;
 /// Case splits [`Bools::meet`] makes before it gives up.
 const MAX_MEET: usize = 1 << 16;
 /// Conditions [`Meets`] keeps; past that, they are searched anew.
@@ -144,6 +152,10 @@ pub struct Meets {
 
 impl Bools {
     fn new() -> Self {
+        Self::with_limit(MAX_NODES)
+    }
+
+    fn with_limit(limit: usize) -> Self {
         Bools {
             nodes: vec![
                 (TERMINAL, Bool::FALSE, Bool::FALSE),
@@ -155,13 +167,14 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            limit,
         }
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
     /// the root (here, it is the other way round).
     fn reversed(&self) -> Self {
-        let mut b = Bools::new();
+        let mut b = Bools::with_limit(self.limit);
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -178,6 +191,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            limit: self.limit,
         }
     }
 
@@ -247,7 +261,7 @@ impl Bools {
         if let Some(&b) = self.unique.get(&(v, lo, hi)) {
             return b;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.limit {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -684,8 +698,25 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// run as two host waves, which exchange that decision and can then meet (a group barrier)
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    structure_in(program, wide, MAX_NODES)
+}
+
+/// [`structure`] with a table of conditions sized from the program rather than the fixed
+/// [`MAX_NODES`]: [`NODES_PER_BLOCK_PAIR`] for each pair of its blocks, at least that. For
+/// the ray-query sites' checks (`emit::sites`), which follow lane conditions through the
+/// whole of a program that holds many walks (a condition's size grows with the blocks it
+/// spans and the branches it names); the translation's own structurisation keeps the fixed
+/// table, so what it makes does not change. The conditions are the same either way: only
+/// where the fixed table would overflow does this one go on.
+pub(crate) fn structure_sized(program: &Program) -> Result<Structured, ShaderError> {
+    let n = program.blocks.len();
+    structure_in(program, &HashSet::new(), MAX_NODES.max(n.saturating_mul(n).saturating_mul(NODES_PER_BLOCK_PAIR)))
+}
+
+fn structure_in(program: &Program, wide: &HashSet<usize>, nodes: usize) -> Result<Structured, ShaderError> {
     let _zone = larp_tracy::zone!("shader: structurise");
     let mut l = Lanes::new(program)?;
+    l.b = Bools::with_limit(nodes);
     l.wide = wide.clone();
     loop {
         let execs = l.masks_in_order();
@@ -846,7 +877,7 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b = Bools::with_limit(self.b.limit);
         self.masks.clear();
         self.other.clear();
         self.seen.clear();

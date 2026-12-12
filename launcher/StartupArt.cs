@@ -17,11 +17,24 @@ namespace GameLauncher {
     static bool Wide(string resolution){
         var m=Regex.Match(resolution??"",@"^(\d{3,5})\s*[x×]\s*(\d{3,5})$",RegexOptions.IgnoreCase);
         if(m.Success)return int.Parse(m.Groups[1].Value)*9>int.Parse(m.Groups[2].Value)*16;
-        return SystemParameters.PrimaryScreenWidth*9>SystemParameters.PrimaryScreenHeight*16+1;
+        return false;
     }
-    bool AutoHor(){
-        if(!Wide(Get("resolution"))||Get("hor_plus")=="1")return false;
-        _s["hor_plus"]="1";return true;
+    bool ConfigureAspect(System.Collections.Specialized.StringDictionary env, string selected){
+        string resolution = env["LARP_RESOLUTION"] ?? selected;
+        if (resolution == "Title Default") {
+            // Both console defaults are 16:9. A saved game resolution takes precedence.
+            string ini = Path.Combine(_appDir, "data", "7952987A", "settings.ini");
+            try {
+                if (File.Exists(ini)) foreach (string line in File.ReadLines(ini)) {
+                    var setting = line.Split(new[] { '=' }, 2);
+                    if (setting.Length == 2 && setting[0].Trim().Equals("resolution", StringComparison.OrdinalIgnoreCase))
+                        resolution = setting[1].Trim();
+                }
+            } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        bool wide = Wide(resolution.Trim());
+        env["LARP_HOR_PLUS"] = wide ? "1" : "0";
+        return wide;
     }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern bool SetProp(IntPtr hwnd,string key,IntPtr value);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr RemoveProp(IntPtr hwnd,string key);
@@ -37,7 +50,7 @@ namespace GameLauncher {
             if(game!=IntPtr.Zero&&game!=hwnd&&GetForegroundWindow()==hwnd)SetForegroundWindow(game);
         }catch(InvalidOperationException){}
     }
-    void StartArtwork(Process proc){
+    void StartArtwork(Process proc, bool wideOutput){
         // Keep the WebView attached to the same HWND throughout Play.
         var shell=(Grid)Content;
         var side=(DockPanel)_radio.Parent;
@@ -46,7 +59,7 @@ namespace GameLauncher {
         var bounds=new Rect(Left,Top,Width,Height);
         var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
         try {
-            var art=new StartupArt(Wide(Get("resolution")),proc.Id);
+            var art=new StartupArt(wideOutput,proc.Id);
             var home=(DockPanel)_musicControls.Parent;
             var controls=new Viewbox{StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Left};
             var strip=new Border{Child=controls,Height=56,VerticalAlignment=VerticalAlignment.Bottom,

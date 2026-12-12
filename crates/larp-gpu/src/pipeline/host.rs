@@ -343,7 +343,10 @@ pub(crate) struct Stage {
     /// view: what `crate::rt::walks_bound` is told of at each bind.
     pub(crate) walks_listed: bool,
     /// Its replacement picks structures from the view heap
-    /// (`crate::shader_replace::heap_structures`): each bind keeps what the
+    /// (`crate::shader_replace::heap_structures`), or its translation, with
+    /// its walks substituted (it binds a host structure view), has sites
+    /// whose views come from the view heap
+    /// (`larp_shader::emit::sites::heap_views`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
@@ -627,7 +630,10 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: if translated.replaced { crate::shader_replace::heap_structures(&shader.hash) } else {
+                        t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::heap_views)
+                    },
                 quad,
                 plan: Plan::of(translated),
             };

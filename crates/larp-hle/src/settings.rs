@@ -794,6 +794,24 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    // Capture once, before any writes. Keep the two console profiles independent.
+    // The launcher reads these values after exit, even with logging disabled.
+    if first && std::env::var_os("KESTREL_CAPTURE_DEFAULTS").is_some() {
+        let file = match crate::console::current() {
+            crate::console::Console::SeriesS => "graphics-defaults-s.ini",
+            crate::console::Console::SeriesX => "graphics-defaults-x.ini",
+        };
+        let mut defaults = String::new();
+        for o in &s.opts {
+            // SAFETY: the same title block and validated offsets as below.
+            if let Some(value) = unsafe { get(block, o.def.target) } {
+                defaults.push_str(&format!("{}={}\n", o.def.key, o.number(value)));
+            }
+        }
+        if let Err(err) = save(&s.path.with_file_name(file), &defaults) {
+            tracing::warn!(%err, "could not save graphics defaults");
+        }
+    }
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.

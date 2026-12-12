@@ -71,3 +71,27 @@ foreach ($preload in $true,$false) {
     if ($e['LARP_RT_PARALLEL_BLAS'] -ne '0' -or $e['LARP_RT_NARROW_BARRIERS'] -ne '0') {throw 'Disabled RT still has active flags'}
 }
 'Performance rule checks passed'
+
+$configure=$type.GetMethod('Configure21',[Reflection.BindingFlags]'Static,NonPublic')
+$names=@('KESTREL_RT_SITES','LARP_TEXTURE_AT_CACHE','LARP_COPY_MEMO','LARP_DESCRIPTOR_STRIPES')
+foreach($mask in 0..15){
+ $env21=New-Object System.Collections.Specialized.StringDictionary
+ foreach($i in 0..3){$d[$names[$i].ToLowerInvariant()]=[string](($mask -shr $i) -band 1)}
+ $getter=[Func[string,string]]{param($k) $d[$k]}
+ $null=$configure.Invoke($null,@($env21.psobject.BaseObject,$getter))
+ foreach($n in $names){if($env21[$n] -ne $d[$n.ToLowerInvariant()]){throw "2.1 switch $n mask $mask"}}
+}
+Write-Output 'All 16 RT and RC.7 combinations passed'
+
+$d['hudless_fg']='1'
+$d['no_frame_gen']='1'
+$d['frame_generation']='off'
+$null=$resolve.Invoke($null,@($d.psobject.BaseObject,$null))
+if ($d['hudless_fg'] -ne '0') {throw 'Disabled frame generation retained the HUD pass'}
+$window=$asm.GetType('GameLauncher.LauncherWindow',$true)
+$wide=$window.GetMethod('Wide',[Reflection.BindingFlags]'Static,NonPublic')
+foreach($size in '3440x1440','2560x1440','5120x1440','3840x2160','2560x1080','1920x1200','5120x2160','1920x1080'){
+ $expected=$size -in '3440x1440','5120x1440','2560x1080','5120x2160'
+ if($wide.Invoke($null,@($size)) -ne $expected){throw "Wrong aspect for $size"}
+}
+Write-Output 'HUD and automatic aspect checks passed'

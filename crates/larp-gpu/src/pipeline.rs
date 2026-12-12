@@ -207,7 +207,16 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        use larp_shader::emit::sites;
+                        let use_table = !without
+                            && t.host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s))
+                            && u64::from_str_radix(&self.hash, 16).is_ok_and(sites::selected);
+                        let applied = if use_table {
+                            tracing::info!(hash = %self.hash, "RT site table translation selected");
+                            None
+                        } else {
+                            crate::shader_replace::apply(&self.hash, self.stage, &mut t.host)
+                        };
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());

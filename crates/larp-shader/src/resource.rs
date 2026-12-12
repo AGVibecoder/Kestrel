@@ -354,13 +354,26 @@ pub fn track(
         out.waterfall.reads.extend(proof.reads);
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
-    // which is what the hardware reads outside a waterfall loop.
+    // which is what the hardware reads outside a waterfall loop; unless a
+    // ray-query site's entry makes the read the lane's own
+    // (`emit::sites::own_lane_read`, which the sites' checks prove picks only
+    // descriptors that only per-lane loads read): each lane loads its own
+    // entry then, as a proven loop's lanes do.
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
         if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
+            out.waterfall.loads.extend(loads);
+        } else if reads.iter().all(|&v| {
+            t.defs[v.0 as usize].is_some_and(|at| {
+                let read = t.inst(at);
+                read.name() == "v_readfirstlane_b32"
+                    && crate::emit::sites::own_lane_read(p, read.machine.offset)
+            })
+        }) {
+            out.waterfall.reads.extend(reads);
             out.waterfall.loads.extend(loads);
         }
     }

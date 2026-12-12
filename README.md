@@ -1,4 +1,4 @@
-# Kestrel 2.0.0.11
+# Kestrel 2.1
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
@@ -6,7 +6,7 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 2.0.0.11 |
+| Component | Recommended for Kestrel 2.1 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -26,11 +26,9 @@ These are recommended hardware targets. Minimum specs and performance at each re
 4. Let the initial shader and pipeline preparation finish. Cache creation can take several minutes. Some game states can still require more work later.
 
 <details>
-<summary>Recommended AMD settings in the launcher</summary>
+<summary>Launcher defaults</summary>
 
-**Start with Recommended AMD and check your resolution.** On a fresh install, Kestrel applies this preset automatically. After selecting your game folder, most players only need to confirm that **Resolution** matches their display.
-
-Upgrading keeps your saved settings. To apply the preset, open **Settings → Graphics → Quick presets → Recommended AMD**. Your selected resolution stays the same.
+New installations start with Game Default. Choose your game folder and confirm the resolution. Upgrades keep your profile.
 
 | Setting | Recommended value |
 |---|---|
@@ -38,15 +36,12 @@ Upgrading keeps your saved settings. To apply the preset, open **Settings → Gr
 | Resolution | Your display’s native resolution |
 | Display mode | Borderless |
 | Frame rate cap, V-Sync and HDR | Off |
-| Ultrawide view (Hor+) | On automatically for displays wider than 16:9 |
-| Upscaler | AMD FSR |
-| Upscaler quality | Quality |
-| Sharpening | 1 |
-| Frame generation | 2× |
-| Frame generator | Built-in MVFG |
-| Keep the HUD sharp | On |
+| Ultrawide view (Hor+) | On automatically for resolutions wider than 16:9 |
+| Upscaler | Game Default, 67% with TAA |
+| Frame generation | Off |
+| Keep the HUD sharp | Off |
 | Texture detail | Default (set in game) |
-| Exposure | 0.0 |
+| Exposure | Set in game |
 | Ray tracing | On |
 | Light RT & Volumetrics | Off |
 | Neural rendering | Off |
@@ -71,6 +66,29 @@ Leave room for the Windows pagefile and shader cache.
 - Check **logs/play.log** after a failure. Include your GPU, driver, resolution and chosen preset when reporting issues. Remove personal paths before posting logs. For shader problems, compare with Native FP16 and Fast permutation disabled.
 - Use **Check for updates** to check GitHub. Click the offered version to download the installer. Close any running game first.
 - Imported builds run separately. Use trusted sources and back up any saves in an imported folder before removing it.
+
+## Reflection and lighting settings
+
+Kestrel reads the game’s graphics values before applying overrides and saves them separately for Series X and Series S. After your first run, close the game to see the captured values in Settings. A number outside the menu’s named choices is shown as recorded. Kestrel-only controls show their own defaults. The game’s initial render scale can differ from the 67% scale chosen by the Game Default preset.
+
+On the observed Series X profile, reflection quality shows **Default (Low)** when the game controls it. Selecting **Low** explicitly stores that override. Both Game Default presets clear shadow and volumetric overrides. They save upscaling and frame generation as Off in the game settings file. Game Default still uses the game’s internal 2/3 scale, while Game Default · Native uses 1:1. The launcher rereads graphics settings after play.
+
+## Presets and display
+
+Quick presets and Setup list Game Default · Native, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Both native presets turn off Keep the HUD sharp. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
+
+## Ray tracing and CPU performance
+
+The installer can upgrade the previous public installation in place. Close the launcher and game and back up your saves before updating.
+
+Settings → Performance has four independent switches. All start enabled. Restart the game after changing them.
+
+- The table covers 64 ray tracing programs with 397 sites. Kestrel uses 58 programs with 367 sites. Six translated programs triggered access violations during local Direct3D 12 pipeline creation, so Kestrel uses the bundled replacements for those six. Disable this switch for the legacy replacement path.
+- Texture lookup cache reuses recent texture lookups on each CPU thread.
+- Buffer lookup cache reuses weak buffer references within a command list.
+- Descriptor lock striping distributes descriptor work across more locks.
+
+Compile All still runs before gameplay when selected. Alias sharing stays disabled. Allow the shader cache to settle after a change. Compare a repeat run on the same route with all four off, the three CPU options alone, RT tables alone and finally all four on. Watch for visual changes in shadows, reflections and lighting. Gameplay performance is unverified.
 
 ## Changes in 2.0.0.11
 
@@ -97,7 +115,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.0.0.11`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.0 notes](docs/2.0.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.0.4`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1 notes](docs/2.1.md) for rendering and startup details.
 
 
 ## Transferring Your Savefile
