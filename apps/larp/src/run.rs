@@ -260,6 +260,14 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // After settings and library setup, before any title thread starts.
+    let started = std::time::Instant::now();
+    tracing::info!("kestrel startup: preparing graphics device");
+    anyhow::ensure!(
+        larp_hle::modules::d3d12x::prepare_graphics_device(),
+        "Could not initialize the DirectX 12 graphics device. Check the preceding host device error."
+    );
+    tracing::info!(elapsed_ms = started.elapsed().as_millis() as u64, "kestrel startup: graphics device ready");
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

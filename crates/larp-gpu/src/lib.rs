@@ -100,6 +100,12 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+
+/// Create the same process-wide device used by the title, before its startup
+/// watchdog begins. A cold driver may take longer than the title's init budget.
+pub fn prepare_graphics_device() -> bool {
+    host::host().is_some()
+}
 pub mod nvapi;
 pub mod neural;
 mod indirect;

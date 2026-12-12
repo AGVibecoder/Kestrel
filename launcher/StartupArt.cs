@@ -165,6 +165,8 @@ namespace GameLauncher {
         }
         public void Observe(string line){
             if(_ending)return;
+            if(line.Contains("kestrel startup: preparing graphics device"))_caption.Text="Preparing graphics device";
+            if(line.Contains("kestrel startup: graphics device ready"))_caption.Text="Starting game";
             if(Ready(line)||line.Contains(" ERROR ")||line.Contains("panicked at")||
                 line.Contains("frame_game_state_ingame_tick_q")&&line.Contains(" WARN ")||
                 line.Contains("frame_render_phases_create")&&line.Contains(" WARN ")){Finish();return;}

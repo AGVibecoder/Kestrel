@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v2.0.0.9";
+        public const string Version = "v2.0.0.11";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -146,7 +146,7 @@ namespace GameLauncher
             Toggle("hudless_fg", "Keep the HUD sharp", true, "Generated frames leave the HUD out, so it does not smear.");
             Add("texture_detail", "Texture detail", Kind.Choice, InGame,
                 "Coarser streamed textures save video memory: each level down takes about 3/4 off the nearest textures.",
-                G(), C("Full", "full"), C("One level down", "1 level down"), C("Two levels down", "2 levels down"));
+                C("Default (set in game)", InGame), C("Full", "full"), C("One level down", "1 level down"), C("Two levels down", "2 levels down"));
             Add("exposure", "Brightness (EV)", Kind.Choice, InGame, "Shifts the picture's exposure.",
                 G(), C("-1.0"), C("-0.75"), C("-0.5"), C("-0.25"), C("0.0"), C("+0.25"), C("+0.5"), C("+0.75"), C("+1.0"));
 
@@ -2069,7 +2069,7 @@ namespace GameLauncher
             new[] { "frame_generation", "2x" },
             new[] { "frame_generator", "mvfg" },
             new[] { "hudless_fg", "1" },
-            new[] { "texture_detail", "full" },
+            new[] { "texture_detail", Opts.InGame },
             new[] { "exposure", "0.0" },
             new[] { "allow_rt", "1" },
             new[] { "light_rt", "0" },
@@ -2092,6 +2092,57 @@ namespace GameLauncher
             new[] { pair[0], pair[0] == "upscaler" || pair[0] == "frame_generation" ? "off" :
                 pair[0] == "no_frame_gen" ? "1" : pair[0] == "upscaler_mode" ? "native" : pair[1] }).ToArray();
 
+        // Keep display, controls and shader preparation choices. Clear saved
+        // graphics overrides as well as launcher flags from earlier presets.
+        private static string[][] GameProfile(bool native)
+        {
+            var pairs = new List<string[]>();
+            foreach (string key in "upscaler_mode sharpening texture_detail exposure frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
+                pairs.Add(new[] { key, Opts.InGame });
+            foreach (var m in RtSettingMap) pairs.Add(new[] { m[0], Opts.InGame });
+            pairs.AddRange(new[] {
+                new[] { "upscaler", native ? "off" : "game" },
+                new[] { "native_aa", "off" }, new[] { "no_frame_gen", "1" },
+                new[] { "frame_generation", "off" }, new[] { "neural", "off" },
+                new[] { "allow_rt", "1" }, new[] { "light_rt", "0" },
+                new[] { "high_fps_detail", "0" }, new[] { "stream_budget", "default" }
+            });
+            return pairs.ToArray();
+        }
+
+        private string[][] GameGraphicsDefaults()
+        {
+            var keys = new HashSet<string>(("upscaler upscaler_mode upscaler_sharpening exposure frame_generation frame_generator neural_rendering neural_sync neural_style neural_strength neural_preset neural_follow_motion texture_detail scaling_mode taa motion_blur motion_blur_limit motion_blur_scale gamma directional_shadow_quality desired_fps vehicle_max_texture_quality").Split(' '), StringComparer.OrdinalIgnoreCase);
+            foreach (var m in RtSettingMap) keys.Add(m[1]);
+            foreach (var m in RecommendedDetailGameIni) keys.Add(m[0]);
+            string file = System.IO.Path.Combine(_appDir, "data", "7952987A", "settings.ini");
+            if (File.Exists(file))
+            {
+                bool quality = false;
+                foreach (string raw in File.ReadAllLines(file))
+                {
+                    string line = raw.Trim();
+                    if (line.StartsWith("[")) quality = line.Equals("[untested]", StringComparison.OrdinalIgnoreCase);
+                    if (quality && Regex.IsMatch(line, @"^[a-zA-Z0-9_]+\s*=")) keys.Add(line.Split('=')[0].Trim());
+                }
+            }
+            return keys.Select(k => new[] { k, "default" }).ToArray();
+        }
+
+        private bool GameApplied(bool native)
+        {
+            return IsPresetApplied(GameProfile(native)) && ReadGameIniGroup(GameGraphicsDefaults()) == true;
+        }
+
+        private void ApplyGameProfile(bool native)
+        {
+            if (_running != null) { Message("Close the game before restoring graphics defaults."); return; }
+            var defaults = GameGraphicsDefaults();
+            UpdateGameSettingsIni(defaults);
+            if (ReadGameIniGroup(defaults) != true) { Message("Could not save game graphics defaults. Check access to settings.ini."); return; }
+            ApplyPreset(GameProfile(native), null);
+        }
+
         private void ApplyNoScaling()
         {
             UpdateGameSettingsIni(RecommendedDetailGameIni);
@@ -2113,7 +2164,7 @@ namespace GameLauncher
             new[] { "frame_generation", "2x" },
             new[] { "frame_generator", "mvfg" },
             new[] { "hudless_fg", "1" },
-            new[] { "texture_detail", "full" },
+            new[] { "texture_detail", Opts.InGame },
             new[] { "exposure", "0.0" },
             new[] { "allow_rt", "1" },
             new[] { "light_rt", "1" },
@@ -2530,7 +2581,8 @@ namespace GameLauncher
         private UIElement PresetSwitcherBar()
         {
             bool recOn = IsRecommendedApplied();
-            bool nativeOn = IsPresetApplied(NoScaling);
+            bool gameOn = GameApplied(false), gameNative = GameApplied(true);
+            bool nativeOn = !gameNative && IsPresetApplied(NoScaling);
             bool fpsOn = IsHighFpsApplied();
             bool tinkerOn = IsTinkerInGameApplied();
             var customNames = ListCustomPresets();
@@ -2554,7 +2606,9 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = nativeOn ? "Full resolution with your native AA choice. Frame generation disabled." : activeCustom != null
+                Text = gameNative ? "Game graphics at 1:1, AA and frame generation off." :
+                    gameOn ? "Game graphics at 67% scale with game TAA and frame generation off." :
+                    nativeOn ? "Full resolution with your native AA choice. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
                     : (tinkerOn
                         ? "Tinker in-game active (all in-game F10 graphics & draw settings unlocked as Set in game, FPS cap Off, Compile all)."
@@ -2564,13 +2618,13 @@ namespace GameLauncher
                                 ? "Recommended AMD preset active (FSR Quality, Frame Gen 2x, Compile all)."
                                 : "Custom settings active. Pick a preset or save your current setup below."))),
                 FontSize = 11.5,
-                Foreground = nativeOn || activeCustom != null || tinkerOn || fpsOn || recOn ? Pal.Green : Pal.Muted,
+                Foreground = gameOn || gameNative || nativeOn || activeCustom != null || tinkerOn || fpsOn || recOn ? Pal.Green : Pal.Muted,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
             });
             g.Children.Add(left);
 
-            var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var btns = new WrapPanel { Width = 530, VerticalAlignment = VerticalAlignment.Center };
             btns.Children.Add(PresetPill("Recommended AMD", recOn, delegate { ApplyRecommended(); }));
             var nativeBtn = PresetPill("No FG / No upscaling", nativeOn, delegate { ApplyNoScaling(); });
             nativeBtn.Margin = new Thickness(8, 0, 0, 0);
@@ -2581,6 +2635,9 @@ namespace GameLauncher
             var tinkerBtn = PresetPill("Tinker in-game", tinkerOn, delegate { ApplyTinkerInGame(); });
             tinkerBtn.Margin = new Thickness(8, 0, 0, 0);
             btns.Children.Add(tinkerBtn);
+            btns.Children.Add(PresetPill("Game Default", gameOn, delegate { ApplyGameProfile(false); }));
+            btns.Children.Add(PresetPill("Game Default · Native", gameNative, delegate { ApplyGameProfile(true); }));
+            foreach (FrameworkElement button in btns.Children) button.Margin = new Thickness(0, 3, 8, 3);
             Grid.SetColumn(btns, 1);
             g.Children.Add(btns);
             outer.Children.Add(g);
@@ -3023,7 +3080,7 @@ namespace GameLauncher
         {
             return PresetCard(
                 "Recommended AMD preset",
-                "Series X \u00B7 Borderless, FPS cap Off, V-Sync Off \u00B7 AMD FSR (Quality, Sharpening 1) \u00B7 Frame Gen 2x (Built-in MVFG, HUD sharp) \u00B7 Full textures \u00B7 Neural Off \u00B7 Compile all shaders (High threads).",
+                "Series X \u00B7 Borderless, FPS cap Off, V-Sync Off \u00B7 AMD FSR (Quality, Sharpening 1) \u00B7 Frame Gen 2x (Built-in MVFG, HUD sharp) \u00B7 Default textures \u00B7 Neural Off \u00B7 Compile all shaders (High threads).",
                 "Use recommended",
                 IsRecommendedApplied(),
                 delegate { ApplyRecommended(); },
@@ -3125,6 +3182,8 @@ namespace GameLauncher
                 rows.Children.Add(SettingRow(Opts.Get("resolution"), true));
                 rows.Children.Add(RecommendedCard());
                 rows.Children.Add(PresetCard("No FG / No upscaling", "Recommended settings at 100% render resolution with your native AA choice. Frame generation disabled.", "Use native", IsPresetApplied(NoScaling), delegate { ApplyNoScaling(); }, new Thickness(14, 10, 10, 0)));
+                rows.Children.Add(PresetCard("Game Default", "Reset graphics, shadows and textures. Game scaling at 67% with TAA. Frame generation off.", "Use defaults", GameApplied(false), delegate { ApplyGameProfile(false); }, new Thickness(14, 10, 10, 0)));
+                rows.Children.Add(PresetCard("Game Default · Native", "Reset graphics and render at 1:1. Upscaling, anti-aliasing and frame generation off.", "Use native defaults", GameApplied(true), delegate { ApplyGameProfile(true); }, new Thickness(14, 10, 10, 0)));
                 rows.Children.Add(HighFpsCard());
                 rows.Children.Add(TinkerInGameCard());
             }
