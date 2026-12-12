@@ -4,6 +4,20 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 
 **[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
 
+## Recommended PC specs
+
+| Component | Recommended for Kestrel 1.3.10.7 |
+|---|---|
+| CPU | 8 cores / 16 threads or more, with AVX2 support |
+| Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
+| Video memory (VRAM) | 12 GB or more for 1080p · 16 GB or more for 3440 × 1440 or 4K |
+| System memory (RAM) | 32 GB, especially for busy scenes |
+| Storage | NVMe SSD with space for your game files and shader cache |
+| Operating system | Windows 11 64-bit recommended. Windows 10 64-bit is also an installer target. |
+| Graphics driver | Current AMD Radeon driver for your GPU |
+
+These are recommended hardware targets. Minimum specs and performance at each resolution have not been verified across all Radeon models.
+
 ## First launch
 
 1. Close older instances and run the installer in a writable folder. Keep a backup of existing saves before changing versions.
@@ -11,7 +25,8 @@ Kestrel is a Windows launcher and Xbox Series translation runtime for users with
 3. Check **Resolution** and choose **Finish setup**, then **Play**. Kestrel selects the primary display resolution when it matches a listed size. Use **Next** for advanced setup.
 4. Let the initial shader and pipeline preparation finish. Cache creation can take several minutes. Some game states can still require more work later.
 
-## Recommended AMD settings
+<details>
+<summary>Recommended AMD settings in the launcher</summary>
 
 **Start with Recommended AMD and check your resolution.** On a fresh install, Kestrel applies this preset automatically. After selecting your game folder, most players only need to confirm that **Resolution** matches their display.
 
@@ -46,9 +61,11 @@ Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast by
 
 **Prefer full-resolution rendering?** Choose **No FG / No upscaling**. It keeps the other Recommended settings, disables frame generation and requests 1:1 rendering with anti-aliasing. The overlay can show **FSR Native** because FSR still handles anti-aliasing. This mode needs more VRAM than FSR Quality.
 
-## Hardware and troubleshooting
+</details>
 
-Target a 64-bit Windows 10 or 11 PC with a current Radeon driver, DirectX 12, Shader Model 6.6 and hardware ray tracing. RDNA 2 or newer is recommended. AMD branding alone does not guarantee compatibility. An AVX2-capable processor, 32 GB RAM, 12 GB or more VRAM and SSD storage are recommended. Higher resolutions can need substantially more VRAM. Leave room for the Windows pagefile and shader cache.
+## Troubleshooting
+
+Leave room for the Windows pagefile and shader cache.
 
 - The installer includes the runtime, Direct3D components, AMD FidelityFX libraries and launcher integration files. YouTube streaming needs internet access and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If playback fails, the game launcher remains usable. **+ Music** accepts local tracks.
 - Check **logs/play.log** after a failure. Include your GPU, driver, resolution and chosen preset when reporting issues. Remove personal paths before posting logs. For shader problems, compare with Native FP16 and Fast permutation disabled.
