@@ -766,7 +766,9 @@ fn write(name: &str, blob: &[u8], replace: bool) {
             let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&header(runtime, name, blob))?;
             file.write_all(blob)?;
-            file.sync_data()
+            // A device flush per PSO serializes startup on some disks. Close
+            // before rename and revalidate the complete checksum on every read.
+            Ok(())
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
     COUNTS.write.add(began.elapsed());

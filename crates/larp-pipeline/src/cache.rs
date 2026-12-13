@@ -68,7 +68,7 @@ impl Cache {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        let written = file.write_all(&output).and_then(|()| file.sync_data());
+        let written = file.write_all(&output);
         drop(file);
         let published = written.and_then(|()| std::fs::rename(&tmp, &path));
         if published.is_err() {
