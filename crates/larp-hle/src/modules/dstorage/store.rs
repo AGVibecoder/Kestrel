@@ -31,7 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -123,6 +123,38 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+// Adapted from Logan1h, larpcity/larp #3292.
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -152,13 +184,13 @@ pub(crate) fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Relaxed);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Relaxed);
+        fail_open_with(STORE.get().expect("store installed before spawn"), &STATE, &WRITING);
     }
 }
 
@@ -358,10 +390,9 @@ fn write(store: &Store, mut files: Files) {
             .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
             .and_then(|()| write_all_at(&files.index, &record, files.index_end));
         if let Err(error) = written {
-            WRITING.store(false, Relaxed);
+            stop_writing_with(store, &WRITING);
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            continue;
+            return;
         }
         files.data_end += loc.record_len();
         files.index_end += INDEX_RECORD as u64;
@@ -580,8 +611,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 
     /// The check's result: the stored bytes against a decode of the same
@@ -645,4 +675,40 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+    #[test]
+    fn failed_open_drains_pending_and_rejects_racing_producers() {
+        let store = Store {
+            data: PathBuf::new(), cap: 1024, index: RwLock::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()), wake: Condvar::new(),
+        };
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+        let before = PENDING.load(Relaxed);
+        let put = || {
+            PENDING.fetch_add(32, Relaxed);
+            enqueue_entry(&store, &writing, Entry {
+                key: Key([0; KEY]), path: "test".into(), bytes: Kept(vec![1; 32]),
+            })
+        };
+        assert!(put());
+        // A regular file cannot act as the cache directory. This exercises
+        // the OS failure path without changing any installed cache.
+        let invalid = std::env::current_exe().unwrap();
+        assert!(load(&store, &invalid).is_err());
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| { for _ in 0..64 { put(); } });
+            }
+            fail_open_with(&store, &state, &writing);
+        });
+        assert!(!put());
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert_eq!(PENDING.load(Relaxed), before);
+    }
 }

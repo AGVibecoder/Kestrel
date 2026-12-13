@@ -358,7 +358,9 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+// vanya890, larpcity/larp #4014.
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -376,9 +378,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -399,6 +401,7 @@ struct Lane {
     running: BTreeMap<u64, Option<(usize, usize)>>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
+    cancelled: Vec<Status>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -436,9 +439,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -611,7 +614,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -620,6 +623,7 @@ impl Lane {
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
             closed: false,
+            cancelled: Vec::new(),
         }
     }
 
@@ -672,18 +676,27 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    // Keep references until outstanding writes have stopped. A poller may
+    // release destination memory as soon as its status leaves E_PENDING.
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        match command {
+            Command::Read(r, _) => destinations.remove(r.address_destination()),
+            Command::Status(status) => lane.cancelled.push(status),
+        }
     }
     for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
-    lane.statuses.clear(); // releases their arrays
+    lane.cancelled.extend(lane.statuses.drain(..).map(|(_, status)| status));
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    lanes.lanes.remove(&id);
+    if let Some(lane) = lanes.lanes.remove(&id) {
+        for status in lane.cancelled {
+            status.cancel();
+        }
+    }
     scheduler.finished.notify_all();
 }
 
@@ -769,7 +782,12 @@ impl Drop for Status {
     }
 }
 
+const E_ABORT: HRESULT = 0x80004004u32 as i32;
 impl Status {
+    fn cancel(self) {
+        self.entry().store(E_ABORT, Ordering::Release);
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -836,13 +854,20 @@ fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
+        if let Command::Status(status) = command { status.cancel(); }
         return;
     };
     let mut lanes = scheduler.lock();
     loop {
-        let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
-            return; // closed: dropped (a status releases its array)
+        let Some(lane) = lanes.lanes.get_mut(&id) else {
+            if let Command::Status(status) = command { status.cancel(); }
+            return;
         };
+        if lane.closed {
+            // Close can be asleep on the condition variable with writes in flight.
+            if let Command::Status(status) = command { lane.cancelled.push(status); }
+            return;
+        }
         // One slot stays free, as the console's count of empty slots says.
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
@@ -881,9 +906,7 @@ extern "system" fn submit(this: QueueRef) {
     scheduler.work.notify_all();
 }
 
-/// Ends the queue whatever its reference count: what was not started never
-/// completes, and this returns once the reads already running have
-/// finished. The title calls this, not `Release`.
+/// Cancel pending work after running reads have finished.
 extern "system" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
@@ -1252,6 +1275,85 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn mixed_priorities_keep_realtime_separate() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(), destinations: Default::default(), next_id: 0,
+            next_seq: 0, staged: 0, staging: STAGING, starved: false,
+            clock: [0; PRIORITY_CLASSES], now: 0, lane_now: [0; PRIORITY_CLASSES],
+        };
+        assert_eq!([-1, 0, 1, 2].map(|p| Lane::new(p, 8).class), [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+        for (id, priority) in [(1, 1), (2, 1), (3, 2)] {
+            let mut lane = Lane::new(priority, 8);
+            let request = Request {
+                options: MEMORY_SOURCE, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 0,
+                source: std::ptr::null(), offset: 0, source_size: 32, intermediate_size: 0,
+                tag: 0, name: std::ptr::null(),
+            };
+            lane.unsubmitted.push(Command::Read(request, None));
+            lanes.lanes.insert(id, lane);
+            lanes.submit(id);
+        }
+        for id in [1, 3, 2] {
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, id);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
+    fn close_cancels_pending_status_and_leaves_destination_untouched() {
+        let queue = queue_for_test();
+        let mut array = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), 2, std::ptr::null(), std::ptr::null(), &mut array), S_OK);
+        let array: Array = array.cast();
+        let mut dest = [0u8; 8];
+        let source = [7u8; 8];
+        enqueue_request(queue, &Request {
+            options: MEMORY_SOURCE, destination: dest.as_mut_ptr().cast(), _page_offset: 0, destination_size: 8,
+            source: source.as_ptr().cast(), offset: 0, source_size: 8, intermediate_size: 0,
+            tag: 0, name: std::ptr::null(),
+        });
+        enqueue_status(queue, array, 0);
+        assert!(!is_complete(array, 0));
+        close(queue);
+        assert_eq!(status_result(array, 0), E_ABORT);
+        enqueue_status(queue, array, 1);
+        assert_eq!(status_result(array, 1), E_ABORT);
+        assert_eq!(dest, [0; 8]);
+        release(array);
+        release(queue);
+    }
+
+    #[test]
+    fn late_status_waits_for_running_read_during_close() {
+        let q = queue_for_test();
+        // SAFETY: this test owns the queue until both threads have finished.
+        let id = unsafe { (*q).state.id };
+        let scheduler = scheduler().unwrap();
+        scheduler.lock().lanes.get_mut(&id).unwrap().running.insert(123, None);
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(create_status_array(std::ptr::null(), 1, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
+        let array: Array = raw.cast();
+        let closer = std::thread::spawn(move || close_lane(id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !scheduler.lock().lanes[&id].closed {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        enqueue_status(q, array, 0);
+        let pending = status_result(array, 0);
+        scheduler.lock().lanes.get_mut(&id).unwrap().running.remove(&123);
+        scheduler.finished.notify_all();
+        closer.join().unwrap();
+        assert_eq!(pending, E_PENDING);
+        assert_eq!(status_result(array, 0), E_ABORT);
+        release(array);
+        release(q);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
