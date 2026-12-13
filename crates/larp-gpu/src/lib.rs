@@ -72,6 +72,7 @@ pub mod descriptor;
 pub mod device;
 /// The live diagnostic log (`LARP_DIAG_LOG`), ported from Leonida's.
 mod diag;
+pub use diag::record_aim_input;
 
 /// What the diagnostic log's stall probe samples threads with
 /// (`larp_loader::thread_ids`, `sample_thread` and `locate`): while no frame

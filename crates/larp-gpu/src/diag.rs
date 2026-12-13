@@ -52,6 +52,43 @@ fn mode() -> u8 {
     })
 }
 
+static AIM_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Input intent at the last poll. A trigger can also mean brake in a vehicle.
+/// The closure is never evaluated outside explicit frame diagnostics.
+#[inline]
+pub fn record_aim_input(read: impl FnOnce() -> (bool, bool, bool)) {
+    if mode() != 2 { return; }
+    let (mouse, pad, mapped) = read();
+    AIM_INPUT.store(mouse as u8 | ((pad as u8) << 1) | ((mapped as u8) << 2), Relaxed);
+}
+
+#[derive(Default)]
+struct AimFrames {
+    previous: Option<(u8, f64)>,
+    upload: [u64; 2],
+}
+
+impl AimFrames {
+    fn sample(&mut self, input: u8, ms: f64, counters: [u64; 2]) -> (u8, bool, u64, u64) {
+        let (old, last) = self.previous.replace((input, ms)).unwrap_or((input, ms));
+        let [us, bytes] = [0,1].map(|i| counters[i].saturating_sub(self.upload[i]));
+        self.upload = counters;
+        (old ^ input, ms - last >= 15.0, us, bytes)
+    }
+}
+
+#[test]
+fn transition_uses_previous_frame_and_keeps_source_changes() {
+    let mut trace = AimFrames::default();
+    assert_eq!(trace.sample(0, 20.0, [10, 9]), (0, false, 10, 9));
+    assert_eq!(trace.sample(5, 35.0, [15, 11]), (5, true, 5, 2));
+    assert_eq!(trace.sample(5, 49.9, [15, 11]), (0, false, 0, 0));
+    trace.upload = [0,0];
+    assert_eq!(trace.sample(2, 20.0, [9, 42]), (7, false, 9, 42));
+    assert_eq!(trace.sample(0, 39.0, [9, 42]), (2, true, 0, 0));
+}
+
 /// Whether the writer thread runs (the memory walker stops with it).
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -98,6 +135,7 @@ struct State {
     /// The running average frame time, ms (hitch frames count at most
     /// twice the average, so one hitch does not hide the next).
     average_ms: f64,
+    aim: AimFrames,
     /// This second's frame times, the most draws one frame made, hitches.
     times: Vec<f32>,
     most_draws: u64,
@@ -171,9 +209,17 @@ pub(crate) fn frame(drawn: u64, submission_us: [u64; 2]) {
         s.summary.hitches += 1;
     }
     if hitch || mode == 2 {
+        let detail = if mode == 2 {
+            let input = AIM_INPUT.load(Relaxed);
+            let counts = crate::host::PREPARING.each_ref().map(|n| n.load(Relaxed));
+            let (edges, spike, us, bytes) = s.aim.sample(input, ms, counts);
+            format!(" input={input} edges={edges} spike15={} upload_us={us} upload_bytes={bytes}", spike as u8)
+        } else {
+            String::new()
+        };
         let t = s.started.elapsed().as_secs_f64();
         let _ = s.tx.send(Msg::Text(format!(
-            "  {} t={t:.3}s frame={ms:.1}ms (avg {average:.1}) draws={draws} prep={prep:.1}ms gpu-wait={wait:.1}ms\n",
+            "  {} t={t:.3}s frame={ms:.1}ms (avg {average:.1}) draws={draws} prep={prep:.1}ms gpu-wait={wait:.1}ms{detail}\n",
             if hitch { "HITCH" } else { "f" },
         )));
     }
@@ -189,6 +235,7 @@ pub(crate) fn second(x: &Second) {
     let mut held = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(s) = held.as_mut() else { return };
     s.submission_us = [0, 0];
+    s.aim.upload = [0, 0];
     let mut times = std::mem::take(&mut s.times);
     times.sort_by(f32::total_cmp);
     let at = |share: f64| times.get(((times.len().max(1) - 1) as f64 * share).round() as usize).copied().unwrap_or(0.0);
@@ -394,6 +441,7 @@ fn start(drawn: u64, submission_us: [u64; 2]) -> Option<State> {
         drawn,
         submission_us,
         average_ms: 0.0,
+        aim: AimFrames::default(),
         times: Vec::with_capacity(256),
         most_draws: 0,
         hitches: 0,

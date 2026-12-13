@@ -89,3 +89,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
 | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
 | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+
+### Aim transitions
+
+Set `LARP_DIAG_LOG=frames` for a controlled on-foot run with frame generation off.
+Each present includes an input bitmask (1 captured right mouse, 2 physical pad left trigger,
+4 mapped left trigger) and changed bits since the previous present. A mouse press can set
+both 1 and 4. A pad is not necessarily a DualSense. These are input samples, not proof
+of camera state. Short pulses between frames may be missed. Compare against stationary
+frames on the same save. `spike15=1` means at least 15 ms longer than the previous frame.
+Upload preparation time and bytes are CPU-side deltas. GPU wait is time blocked on the GPU,
+not GPU execution duration. Use interval GPU utilization separately. Unset the variable after capture.
