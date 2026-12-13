@@ -43,7 +43,7 @@ namespace GameLauncher {
         }finally{_sizing=false;}
     }
     void FitShell(bool show){
-        if(_loading!=null || (show==_showSide && IsLoaded))return;
+        if(_loading!=null || WindowState==WindowState.Minimized || show==_showSide)return;
         var area=CurrentArea();
         var width=Width+(show?384:-384);
         _showSide=show;
@@ -88,7 +88,10 @@ namespace GameLauncher {
             var old=_web;_web=null;
             _radio.Children.Remove(old);old.Dispose();
         }
-        ((DockPanel)_radio.Parent).Visibility=Visibility.Collapsed;FitShell(false);
+        if(!_resumeMusic){
+            ((DockPanel)_radio.Parent).Visibility=Visibility.Collapsed;
+            FitShell(false);
+        }
         if(_online){_playing=false;_pause.Text="▶";_song.Text="♫   "+Tracks[_index];}
     }
     void RadioError(string message){

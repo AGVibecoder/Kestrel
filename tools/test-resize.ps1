@@ -5,6 +5,12 @@ $type=$asm.GetType('GameLauncher.LauncherWindow',$true)
 $flags=[Reflection.BindingFlags]'Instance,NonPublic,DeclaredOnly'
 $w=$type.GetConstructor($flags,$null,[type[]]@([bool]),$null).Invoke(@($true))
 $count=0
+$initial=$w.Width
+$w.WindowState='Minimized'
+$type.GetMethod('FitShell',$flags).Invoke($w,@($false))
+$w.WindowState='Normal'
+$type.GetMethod('FitShell',$flags).Invoke($w,@($true))
+if($w.Width -ne $initial){throw 'Restore changed width'}
 foreach($show in @($true,$false)){
  $type.GetField('_radio',$flags).GetValue($w).Parent.Visibility=if($show){'Visible'}else{'Collapsed'}
  $type.GetMethod('FitShell',$flags).Invoke($w,@($show))
