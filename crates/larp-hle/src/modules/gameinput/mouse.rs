@@ -1002,9 +1002,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         first
     };
     let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
-    let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
-    };
+    let mouse_claimed = |vk| cfg.claims_mouse(vk);
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
             first
@@ -1404,8 +1402,18 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
     ((vx * gain).clamp(-1.0, 1.0), (vy * gain).clamp(-1.0, 1.0))
 }
 
+impl Bindings {
+    fn claims_mouse(&self, vk: u8) -> bool {
+        self.buttons.iter().any(|&(k, _)| k == vk)
+            || self.focus_vks.contains(&vk)
+            || [self.left_trigger_vk, self.right_trigger_vk, self.move_left,
+                self.move_right, self.move_up, self.move_down].contains(&vk)
+    }
+}
+
 fn bound_vk_held(keys: &[KeyState], mb: u32, vk: u8) -> bool {
     match vk {
+        0 => false,
         0x04 => mb & MB_MIDDLE != 0,
         0x05 => mb & MB_X1 != 0,
         0x06 => mb & MB_X2 != 0,
@@ -1434,9 +1442,7 @@ fn eval_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool) -> u3
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
-    let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
-    };
+    let mouse_claimed = |vk| cfg.claims_mouse(vk);
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
     }
@@ -1460,7 +1466,7 @@ fn apply_driving_overrides(
     left_y: &mut f32,
 ) {
     let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+        if bound_vk_held(keys, mb, vk) {
             1.0
         } else {
             0.0
@@ -1479,18 +1485,18 @@ fn apply_driving_overrides(
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     let mb = if CAPTURED.load(Ordering::Relaxed) {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
+    };
+
+    let on = |vk: u8| -> f32 {
+        if bound_vk_held(keys, mb, vk) {
+            1.0
+        } else {
+            0.0
+        }
     };
 
     let driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
@@ -1734,6 +1740,26 @@ mod tests {
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
         assert_eq!(vk_name(0x06), "Mouse5");
+    }
+
+    #[test]
+    fn side_buttons_follow_trigger_and_driving_binds_without_default_shoulders() {
+        use larp_core::pad::PadControl as C;
+        let mut cfg = default_bindings();
+        cfg.left_trigger_vk = 0x05;
+        cfg.move_up = 0x06;
+        let bound = bound_keys_of(&cfg);
+        assert!(keys_of(&bound, C::LeftTrigger).contains(&0x05));
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
+        for mb in [MB_X1, MB_X2, 0] {
+            let mut buttons = eval_buttons(&cfg, &[], mb, true);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[], mb, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(buttons & (LEFT_SHOULDER | RIGHT_SHOULDER), 0);
+            assert_eq!(lt, if mb == MB_X1 { 1.0 } else { 0.0 });
+            assert_eq!(rt, if mb == MB_X2 { 1.0 } else { 0.0 });
+        }
     }
 
     #[test]
