@@ -2920,7 +2920,7 @@ namespace GameLauncher
                 {
                     Message("Imported " + srcFiles + " save file(s) from:\n" + srcSaves + backupNote);
                 }
-                ShowStatus("Imported " + srcFiles + " save file(s)" + iniNote + ".", Pal.Green);
+                LaunchStatus("Imported " + srcFiles + " save file(s)" + iniNote + ".", Pal.Green, false);
                 if (_page == "settings") Show("settings");
                 else if (_page == "setup") Redraw();
             }
@@ -3928,14 +3928,18 @@ namespace GameLauncher
         private void ShowIssueReport()
         {
             var logs = ReadIssueLogs();
+            var work = System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
+            var transform = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice;
+            double availableHeight = work.Height * transform.M22;
+            double availableWidth = work.Width * transform.M11;
             var dialog = new Window
             {
                 Title = "Report a problem to GitHub",
                 Owner = this,
-                Width = 620,
-                Height = 650,
-                MinWidth = 540,
-                MinHeight = 560,
+                Width = Math.Min(620, availableWidth),
+                Height = Math.Min(650, availableHeight),
+                MinWidth = Math.Min(540, availableWidth),
+                MinHeight = Math.Min(560, availableHeight),
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 ResizeMode = ResizeMode.CanResize,
                 Background = Pal.Bg,
