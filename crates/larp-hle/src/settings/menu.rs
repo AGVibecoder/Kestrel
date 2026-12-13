@@ -54,10 +54,9 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 2;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
-const TAB_UNTESTED: usize = 2;
 
 /// Look sensitivity multiplier presets offered in `F1 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -71,7 +70,6 @@ enum ControlRow {
     Sensitivity,
     InvertY,
     WheelInvert,
-    VehicleAutoCenter,
     Bind(usize),
     ResetDefaults,
 }
@@ -82,7 +80,6 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::Sensitivity,
         ControlRow::InvertY,
         ControlRow::WheelInvert,
-        ControlRow::VehicleAutoCenter,
     ];
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
@@ -201,25 +198,17 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
-/// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
+/// Keep F1 independent of renderer resets, boot presets and launcher locks.
+pub(super) fn live_option(s: &State, i: usize) -> bool {
+    let o = &s.opts[i];
+    o.env.is_none() && o.def.page == Page::Picture
+        && matches!(o.def.key, "frame_rate" | "first_person" | "gamma" | "exposure")
+        && matches!(o.when(s.live), When::Now)
+}
+
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    let target = match page {
-        TAB_PICTURE => Page::Picture,
-        TAB_UNTESTED => Page::Untested,
-        _ => return Vec::new(),
-    };
-    let mut list = Vec::new();
-    if page == TAB_PICTURE {
-        list.push(NO_FG_ROW);
-        list.push(HIGH_FPS_ROW);
-        list.push(LIGHT_RT_ROW);
-    }
-    list.extend((0..s.opts.len()).filter(|&i| s.opts[i].def.page == target));
-    // The first page ends with the menu's style: the way to the new look.
-    if page == TAB_PICTURE {
-        list.push(STYLE_ROW);
-    }
-    list
+    if page != TAB_PICTURE { return Vec::new(); }
+    (0..s.opts.len()).filter(|&i| live_option(s, i)).chain([STYLE_ROW]).collect()
 }
 
 /// The menu's style as a row of the classic panel (not one of the options).
@@ -690,8 +679,7 @@ fn control_choice_count(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled
         | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::VehicleAutoCenter => 2,
+        | ControlRow::WheelInvert => 2,
         ControlRow::ResetDefaults => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
@@ -704,7 +692,6 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
-        ControlRow::VehicleAutoCenter => usize::from(mouse::vehicle_auto_center()),
         ControlRow::ResetDefaults => 0, // 0 = cancel, 1 = Standard, 2 = Standard FPS
         ControlRow::Bind(_) => 0,
     }
@@ -714,8 +701,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
         ControlRow::Enabled
         | ControlRow::InvertY
-        | ControlRow::WheelInvert
-        | ControlRow::VehicleAutoCenter => {
+        | ControlRow::WheelInvert => {
             if idx == 0 {
                 "off".to_owned()
             } else {
@@ -768,16 +754,6 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             mouse::set_wheel_invert(on).map(|p| {
                 format!(
                     "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
-        ControlRow::VehicleAutoCenter => {
-            let on = idx != 0;
-            mouse::set_vehicle_auto_center(on).map(|p| {
-                format!(
-                    "Vehicle auto-center -> {} ({})",
                     if on { "on" } else { "off" },
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
@@ -873,6 +849,7 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    if !live_option(s, o) { return; }
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -1008,7 +985,6 @@ fn title_row(page: usize) -> Row {
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
-        larp_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
         .iter()
@@ -1069,12 +1045,6 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             on_off(mouse::wheel_invert()),
             "now",
             "Reverse scroll wheel direction for weapon/radio cycling.",
-        ),
-        ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
-            on_off(mouse::vehicle_auto_center()),
-            "restart",
-            "Allow vehicle camera auto-centering while driving (takes effect on restart).",
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
