@@ -821,6 +821,11 @@ impl State {
             mouse::discard_motion();
         }
         let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
+        larp_gpu::record_aim_input(|| (
+            mapped && mouse::captured_right_button(),
+            pads.iter().flatten().any(|pad| pad.left_trigger >= 0.5),
+            typed.left_trigger >= 0.5,
+        ));
         if larp_gpu::startup::confirm(blocked || !keys.is_empty() || pads.iter().flatten().any(PadState::pressed)) {
             typed.buttons |= A;
         }

@@ -1041,6 +1041,10 @@ pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
 
+pub(super) fn captured_right_button() -> bool {
+    CAPTURED.load(Ordering::Relaxed) && MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_RIGHT != 0
+}
+
 pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
