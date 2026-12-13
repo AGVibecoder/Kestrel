@@ -119,7 +119,13 @@ namespace GameLauncher
                 "The game's own frame rate target. Off uncaps the frame rate (uses the engine's 240 fps ceiling).",
                 C("Off", "off"), C("120 fps", "120"), C("60 fps", "60"), C("40 fps", "40"), C("30 fps", "30"));
             Toggle("vsync", "V-Sync", false, "No tearing; caps the frame rate at the screen's refresh rate.");
-            Toggle("hdr", "HDR", false, "HDR10 output. Turn on only with an HDR screen and HDR on in Windows.");
+            Toggle("hdr", "HDR", false, "HDR10 output requires Windows HDR. Restart the game after changing HDR settings.");
+            Add("hdr_paper_white", "HDR interface brightness", Kind.Choice, "150",
+                "Brightness of the interface in nits on HDR output. Applies at startup.",
+                C("80"), C("100"), C("150"), C("200"), C("250"), C("300"), C("400"), C("500"));
+            Add("hdr_peak", "HDR peak brightness", Kind.Choice, "auto",
+                "Peak luminance reported to the game in nits. Auto uses the Windows display reading at startup.",
+                C("Auto", "auto"), C("400"), C("600"), C("800"), C("1000"), C("1400"), C("2000"), C("4000"));
 
             // Graphics
             Add("upscaler", "Upscaler", Kind.Choice, InGame,
@@ -912,7 +918,7 @@ namespace GameLauncher
             switch (tab)
             {
                 case "game": return new[] { "game_dir", "console" };
-                case "display": return new[] { "resolution", "display_mode", "fps", "vsync", "hdr" };
+                case "display": return new[] { "resolution", "display_mode", "fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
                 case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
@@ -3404,7 +3410,7 @@ namespace GameLauncher
             if (res != "Title Default") env["LARP_RESOLUTION"] = res;
             env["LARP_PRELOAD_THREADS"] = Get("preload_threads");
             if (Get("pipeline_wait") == "1") env["LARP_PIPELINE_WAIT_MS"] = "8";
-            if (Get("hdr") == "1") env["LARP_HDR"] = "1";
+            ConfigureHdr(env, Get("hdr") == "1", Get("hdr_paper_white"), Get("hdr_peak"));
             if (Get("vsync") == "1") env["LARP_VSYNC"] = "1";
             // Atlas Package shader options: "auto" leaves the engine's default (on for AMD cards).
             string nativeHalf = Get("native_f16");
@@ -4100,6 +4106,23 @@ namespace GameLauncher
                 if (count != Opts.InGame) env["LARP_FRAME_GENERATION"] = count;
                 if (Get("frame_generator") != Opts.InGame) env["LARP_FRAME_GENERATOR"] = Get("frame_generator");
             }
+        }
+
+        internal static void ConfigureHdr(System.Collections.Specialized.StringDictionary env, bool enabled, string paper, string peak)
+        {
+            foreach (string prefix in new[] { "LARP_HDR", "DARNER_HDR" })
+            {
+                env.Remove(prefix);
+                env.Remove(prefix + "_PAPER_WHITE");
+                env.Remove(prefix + "_MAX_NITS");
+            }
+            if (!enabled) return;
+            env["LARP_HDR"] = "1";
+            int n;
+            if (int.TryParse(paper, out n) && n >= 80 && n <= 500)
+                env["LARP_HDR_PAPER_WHITE"] = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (int.TryParse(peak, out n) && n >= 200 && n <= 10000)
+                env["LARP_HDR_MAX_NITS"] = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
         internal static void ConfigureNative(System.Collections.Specialized.StringDictionary env, string mode)
