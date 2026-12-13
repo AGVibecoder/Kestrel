@@ -16,6 +16,13 @@ namespace GameLauncher {
         return new TextBlock{Text=s,FontFamily=Pal.Heavy,FontStyle=FontStyles.Italic,Foreground=Pal.Text,FontSize=size,VerticalAlignment=VerticalAlignment.Center};
     }
     Grid _back;
+    ScrollViewer _viewport;
+    void ArrangeShell(){
+        if(_viewport==null)return;
+        var panel=(DockPanel)_viewport.Content;
+        panel.Width=Math.Max(_loading!=null?0:820+(_showSide?384:0),_viewport.ViewportWidth);
+        panel.Height=Math.Max(_loading!=null?0:504,_viewport.ViewportHeight);
+    }
     UIElement BuildShell(){
         var root=new Grid{ClipToBounds=true,Background=Brushes.Black};
         root.Children.Add(_photo);root.Children.Add(_next);
@@ -48,7 +55,10 @@ namespace GameLauncher {
         AttachScenes(root);
         var shell=new Grid{Background=Pal.B("#120F1B")};
         var dock=new DockPanel();
-        shell.Children.Add(dock);
+        _viewport=new ScrollViewer{Content=dock,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility=ScrollBarVisibility.Auto,FocusVisualStyle=null};
+        _viewport.ScrollChanged+=delegate{ArrangeShell();};
+        shell.Children.Add(_viewport);
         AttachRadio(dock);
         root.Width=1180;root.Height=720;
         dock.Children.Add(new Viewbox{Child=root,Stretch=Stretch.Uniform});
