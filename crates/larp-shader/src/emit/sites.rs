@@ -5118,7 +5118,11 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
     let _zone = larp_tracy::zone!("shader: ray-query sites");
     let hash = super::by_hash::hash(c);
     // Keep the original seven interfaces when running the legacy replacement set.
-    if !selected(hash) && !matches!(hash, 0xf607_780a_a8e5_02d0 |
+    #[cfg(all(test, feature = "host"))]
+    let probing = PROBE.with(|id| id.get() == Some(hash));
+    #[cfg(not(all(test, feature = "host")))]
+    let probing = false;
+    if !probing && !selected(hash) && !matches!(hash, 0xf607_780a_a8e5_02d0 |
         0x0873_f80d_d84a_3c5c |
         0x32ed_072b_9f84_5048 |
         0x36f0_4a4e_d0ad_1d9b |
@@ -6159,4 +6163,57 @@ pub fn selected(hash: u64) -> bool {
     enabled() && listed(hash) && !matches!(hash,
         0x0fa0_a1fc_b90a_8d21 | 0x381e_f164_94cc_782d | 0x08e5_0a38_1bf0_a55d |
         0x8e5d_070d_8d47_93ea | 0x41d9_4341_5588_0e8a | 0x6d7f_e774_5ab9_c6d8)
+}
+
+// The override exists exclusively in the unit-test binary, for this thread.
+#[cfg(all(test, feature = "host"))]
+thread_local! {
+    static PROBE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+const EXCLUDED: [u64; 6] = [
+    0x0fa0_a1fc_b90a_8d21, 0x381e_f164_94cc_782d, 0x41d9_4341_5588_0e8a,
+    0x6d7f_e774_5ab9_c6d8, 0x08e5_0a38_1bf0_a55d, 0x8e5d_070d_8d47_93ea,
+];
+
+#[cfg(test)]
+#[test]
+fn quarantined_reflections_keep_replacements() {
+    for h in EXCLUDED {
+        assert!(listed(h) && !selected(h));
+    }
+}
+
+#[cfg(all(test, feature = "host"))]
+#[test]
+#[ignore = "one isolated process per excluded shader, requires local shaders.rpf and Radeon"]
+fn isolated_reflection() {
+    use crate::emit;
+    use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+    let id = u64::from_str_radix(&std::env::var("KESTREL_TEST_SHADER").unwrap(), 16).unwrap();
+    assert!(EXCLUDED.contains(&id) && enabled() && !selected(id));
+    emit::set_host_amd(true);
+    emit::set_host_max_wave(64);
+    emit::set_host_native16(std::env::var("KESTREL_TEST_FP16").as_deref() != Ok("0"));
+    let data = std::fs::read(std::env::var_os("KESTREL_TEST_RPF").unwrap()).unwrap();
+    let bytes = larp_game::sgd5::records(&data).filter_map(|r| r.unpack()).find(|b| {
+        u64::from_be_bytes(blake3::hash(b).as_bytes()[..8].try_into().unwrap()) == id
+    }).expect("shader absent from archive");
+    eprintln!("{id:016x} translate");
+    PROBE.with(|v| v.set(Some(id)));
+    let mut shader = emit::translate(&bytes).unwrap();
+    PROBE.with(|v| v.set(None));
+    assert!(shader.root_srvs.iter().any(|&s| is_rtas_slot(s)));
+    eprintln!("{id:016x} validate");
+    use super::validator::Validator;
+    let mut validator = Validator::load(Validator::default_path().as_deref()).unwrap();
+    validator.validate(&mut shader.dxil).unwrap();
+    eprintln!("{id:016x} device");
+    let device = emit::host::Host::new().unwrap();
+    eprintln!("{id:016x} root");
+    let root = device.root_signature_for(&[(&shader, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+    eprintln!("{id:016x} pipeline");
+    let _pso = device.compute_pipeline_with(&root, &shader.dxil).unwrap();
+    eprintln!("{id:016x} passed");
 }
