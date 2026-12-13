@@ -2244,7 +2244,8 @@ extern "system" fn ramp_layout(block: u64) -> u64 {
 /// (`layer::memory_start`), by handle, for [`rows_from_memory`]: from the
 /// first object that reads the texture to the texture's release
 /// ([`release`]). Shared, so a release leaves a reader its bytes.
-static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
+type RowSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<[u8]>>>>;
+static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, RowSlot>>> = LazyLock::new(Default::default);
 
 /// The value that ends a row before its length (0x14404D959).
 const ROW_END: u32 = 0xFFFF_BBFF;
@@ -2398,16 +2399,30 @@ fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
     if let Some(bytes) = layer::placed_row_prefix(handle, len) {
         return bytes;
     }
-    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
+    rebuilt_rows(handle, len, || layer::memory_start(handle, len))
+}
+
+fn rebuilt_rows(handle: u64, len: usize, rebuild: impl FnOnce() -> Option<Vec<u8>>) -> std::sync::Arc<[u8]> {
+    // Pin only this generation's slot. Release can unlink it while GPU
+    // readback runs. A late result then reaches its reader but never a
+    // replacement handle. No cache lock is held during reconstruction.
+    let cached = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle).cloned();
+    let slot = cached.unwrap_or_else(|| {
+        ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).entry(handle).or_default().clone()
+    });
+    if let Some(bytes) = slot.read().unwrap_or_else(|e| e.into_inner()).as_ref()
         && bytes.len() >= len
     {
         return bytes.clone();
     }
-    let Some(bytes) = layer::memory_start(handle, len) else {
+    let Some(bytes) = rebuild() else {
         unreached(0x1_4404_D956, "the rows' loaded texture has no memory the layer can rebuild")
     };
     let bytes: std::sync::Arc<[u8]> = bytes.into();
-    ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).insert(handle, bytes.clone());
+    let mut stored = slot.write().unwrap_or_else(|e| e.into_inner());
+    if stored.as_ref().is_none_or(|old| old.len() < bytes.len()) {
+        *stored = Some(bytes.clone());
+    }
     bytes
 }
 
@@ -2709,6 +2724,30 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn release_during_rebuild_does_not_restore_retired_bytes() {
+        let handle = 0xff00_0000_0000_0077;
+        let reader = rebuilt_rows(handle, 4, || {
+            // Deterministically interleave release between lookup and publication.
+            ROWS_MEMORY.write().unwrap().remove(&handle);
+            Some(vec![1, 2, 3, 4])
+        });
+        assert_eq!(&*reader, &[1, 2, 3, 4]);
+        assert!(!ROWS_MEMORY.read().unwrap().contains_key(&handle));
+    }
+
+    #[test]
+    fn delayed_short_read_cannot_replace_longer_rows() {
+        let handle = 0xff00_0000_0000_0078;
+        let short = rebuilt_rows(handle, 2, || {
+            let _ = rebuilt_rows(handle, 4, || Some(vec![1, 2, 3, 4]));
+            Some(vec![1, 2])
+        });
+        assert_eq!(&*short, &[1, 2]);
+        assert_eq!(&*rebuilt_rows(handle, 4, || panic!("duplicate readback")), &[1, 2, 3, 4]);
+        ROWS_MEMORY.write().unwrap().remove(&handle);
+    }
 
     #[test]
     fn loaded_rows_survive_placement_without_a_gpu_image() {
