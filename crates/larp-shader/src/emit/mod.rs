@@ -182,7 +182,7 @@ fn fast_permute() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass.
+/// - unset: standard passes.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -191,7 +191,8 @@ fn fast_permute() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it, 8192 native SM 6.2 16-bit float ops where
-///   the host supports them.
+///   the host supports them. With the explicit `trial:` prefix add 16384 for control
+///   flow simplification and 32768 for float phi/select bitcasts.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -211,16 +212,21 @@ pub fn shader_d2() -> bool {
     })
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+/// `LARP_SHADER_OPT`'s value; standard passes when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
+    let raw = value.map(str::trim);
+    let trial = raw.and_then(|v| v.strip_prefix("trial:"));
+    let allowed = bitcode::opt::ALL | if trial.is_some() { bitcode::opt::TRIAL } else { 0 };
+    let parsed = trial.or(raw)
         .and_then(|v| match v.strip_prefix("0x") {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let passes = parsed.map_or(bitcode::opt::ALL, |n| n & allowed);
+    // Both trials operate during folding. Include that dependency in
+    // the effective mask used by the translator and its cache.
+    if passes & bitcode::opt::TRIAL != 0 { passes | bitcode::opt::FOLD } else { passes }
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -1556,5 +1562,19 @@ mod no_live_quads_tests {
                 assert_eq!(asked.key(amd).is_some(), takes_some, "{value:?} amd={amd}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn optimizer_trials_are_independent_and_off_by_default() {
+    use bitcode::opt::{ALL, CFG, BITCASTS};
+    assert_eq!(parse_shader_opt(None), ALL);
+    assert_eq!(ALL & (CFG | BITCASTS), 0);
+    for trial in [CFG, BITCASTS, CFG | BITCASTS] {
+        assert_eq!(parse_shader_opt(Some(&format!("trial:{trial}"))), trial | bitcode::opt::FOLD);
+        let mask = ALL | trial;
+        assert_eq!(parse_shader_opt(Some(&format!("0x{mask:x}"))), ALL);
+        assert_eq!(parse_shader_opt(Some(&format!("trial:0x{mask:x}"))), mask);
     }
 }
