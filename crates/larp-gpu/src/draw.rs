@@ -463,6 +463,7 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    recycled_clean: bool,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -966,6 +967,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.mark_used();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -1786,7 +1788,7 @@ struct Picked {
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
 #[derive(Default)]
-struct Picks {
+pub(crate) struct Picks {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -1849,6 +1851,26 @@ impl Picks {
             }
         }
         Some(was)
+    }
+
+    // ExzoTikStyle, larpcity/larp #4178. Always resolve the actual
+    // descriptor first. Only the reverse indexes and span counts can be reused.
+    fn refresh(&mut self, slot: u32, now: Option<Picked>) {
+        if let (Some(a), Some(b)) = (self.slots.get(&slot), &now)
+            && a.entry == b.entry && a.watch == b.watch
+            && match (&a.copy, &b.copy) {
+                (None, None) => true,
+                (Some((x, l, r)), Some((y, m, n))) =>
+                    std::sync::Arc::ptr_eq(x, y) && (l, r) == (m, n),
+                _ => false,
+            }
+        {
+            return;
+        }
+        self.take(slot);
+        if let Some(p) = now {
+            self.put(slot, p);
+        }
     }
 
     fn put(&mut self, slot: u32, picked: Picked) {
@@ -2177,8 +2199,21 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
-    pub(crate) fn reset(&mut self, pipeline: This) {
+    // Adapted from sagita88123, larpcity/larp #4219. Only a spare
+    // untouched since recycling may skip the second full clear.
+    pub(crate) fn mark_used(&mut self) {
+        self.recycled_clean = false;
+    }
+
+    pub(crate) fn clear_for_recycle(&mut self) {
         self.clear();
+        self.recycled_clean = true;
+    }
+
+    pub(crate) fn reset(&mut self, pipeline: This) {
+        if !std::mem::take(&mut self.recycled_clean) {
+            self.clear();
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -2244,6 +2279,7 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            recycled_clean,
             input_copies,
             kept_list_id,
             kept_psos,
@@ -2311,6 +2347,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        *recycled_clean = false;
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
@@ -2822,6 +2859,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -3831,12 +3869,10 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        static KEPT: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
-        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = kept
-            .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
-            .or_default();
+        // A heap owns its index. Recreating it at the same address
+        // always starts a full scan and drops references to old copies.
+        let mut kept = host.picks.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = &mut *kept;
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -3913,7 +3949,8 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+            #[cfg(feature = "diagnostics")]
+            let _before = picks.slots.get(&index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3956,20 +3993,20 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let before = _before
+                && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
                 });
                 let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
                 });
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
@@ -3988,7 +4025,7 @@ impl State {
                             slot = index,
                             found = WHAT[what],
                             watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            entry = ?before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -3996,9 +4033,7 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
+            picks.refresh(index, now);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -7909,5 +7944,37 @@ mod entry_cache_tests {
         // Context change (moved bumped): a new epoch, a miss.
         cache.sync(100, 1, 0x1000, 2);
         assert!(cache.lookup(rec, 0, now, false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod recycling_tests {
+    use super::*;
+    #[test]
+    fn refresh_tracks_rewrites_and_removal() {
+        let mut p = Picks::default();
+        for (entry, watch) in [(1, (8, 24)), (1, (8, 24)), (2, (8, 24)), (2, (16, 32))] {
+            p.refresh(3, Some(Picked { copy: None, entry: Some(entry), watch }));
+            assert_eq!(p.by_entry.len(), 1);
+            assert!(p.by_entry.contains(&(entry, 3)));
+            assert_eq!(p.by_watch.len(), 1);
+            assert!(p.by_watch[&watch].contains(&3));
+        }
+        p.refresh(3, None);
+        assert!(p.by_entry.is_empty() && p.by_watch.is_empty() && p.slots.is_empty());
+    }
+
+    #[test]
+    fn recycled_state_consumes_clean_flag_once() {
+        let mut s = Box::<State>::default();
+        s.clear_for_recycle();
+        assert!(s.recycled_clean);
+        s.reset(std::ptr::null_mut());
+        assert!(!s.recycled_clean);
+        s.clear_for_recycle();
+        s.mark_used();
+        s.upload_block(4096, 32);
+        s.reset(std::ptr::null_mut());
+        assert!(s.upload_blocks.is_empty());
     }
 }

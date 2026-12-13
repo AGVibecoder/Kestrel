@@ -44,6 +44,7 @@ fn null_kind_for(view: &View) -> u8 {
 }
 
 pub(crate) struct HostHeap {
+    pub(crate) picks: std::sync::Mutex<crate::draw::Picks>,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -495,6 +496,7 @@ impl HostHeap {
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
+            picks: Default::default(),
             heap,
             cpu,
             gpu,
