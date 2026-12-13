@@ -4780,6 +4780,15 @@ pub mod mips {
         }
     }
 
+    /// Sample current flags. The cumulative report spans several diagnostic
+    /// rows, so reading its frame counts here could count one event repeatedly.
+    pub(crate) fn pressure_now() -> Option<[u64; 2]> {
+        let at = AT.get()?;
+        // SAFETY: the same title globals sampled by frame(), while presenting.
+        let flags = unsafe { [read::<u8>(at.starved), read::<u8>(at.pressure)] };
+        Some(flags.map(u64::from))
+    }
+
     /// Once a frame (the frame's first drain of the texture events): the
     /// starved and pressure bytes and the frame step, sampled.
     pub(crate) fn frame() {

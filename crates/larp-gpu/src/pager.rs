@@ -979,6 +979,18 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Snapshot before line() consumes the counters. Never take the pager lock
+/// from the diagnostic writer or follow addresses for an unknown title.
+pub(crate) fn pressure_snapshot() -> Option<[u64; 4]> {
+    let t = TITLE.get()?;
+    if ARENA[1].load(Relaxed) == 0 { return None; }
+    // SAFETY: same installed title counters as line(), sampled during present.
+    let (used, budget) = unsafe {
+        ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile())
+    };
+    Some([used, budget, FRAME[REFUSED_BUDGET].load(Relaxed), FRAME[REFUSED_ROOM].load(Relaxed)])
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
