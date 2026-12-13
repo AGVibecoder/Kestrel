@@ -41,7 +41,7 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
 
-pub use larp_gpu::pipeline::{chunks_install, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use larp_gpu::pipeline::{begin_render_phases, chunks_install, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
 pub use larp_gpu::prepare_graphics_device;
 pub use larp_gpu::pipeline::{begin_shader_file, preload_title_shader, register_archive_preload, shader_record_finished};
 pub use larp_gpu::stall_sampler;

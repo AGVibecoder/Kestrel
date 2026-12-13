@@ -1677,6 +1677,10 @@ fn create() -> windows::core::Result<Host> {
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .map(|d| (d.VendorId, d.DeviceId));
+        crate::pipeline::blobs::identify_runtime(
+            ids,
+            adapter.as_ref().and_then(|a| a.CheckInterfaceSupport(&IDXGIDevice::IID).ok()),
+        );
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
         let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();

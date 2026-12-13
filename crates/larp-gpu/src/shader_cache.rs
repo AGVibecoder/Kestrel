@@ -190,6 +190,21 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+static PERSISTENCE_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn persistence_failed() -> bool {
+    PERSISTENCE_FAILED.load(Ordering::Relaxed)
+}
+
+fn shader_checksum(id: &str, input: &[u8], output: &[u8]) -> blake3::Hash {
+    blake3::Hasher::new().update(id.as_bytes()).update(&[0]).update(input).update(output).finalize()
+}
+
+fn verified<'a>(id: &str, input: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
+    let (payload, tag) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    (!payload.is_empty() && shader_checksum(id, input, payload).as_bytes() == tag).then_some(payload)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -214,6 +229,7 @@ fn translation(
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
 /// translation out. `ran` tells a miss from a hit.
 struct Translate<F> {
+    fallback: std::sync::Mutex<Option<HostShader>>,
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
@@ -226,13 +242,18 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3 binds the serialized program to its source and converter.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let mut output = encode(&shader);
+        let checksum = shader_checksum(self.id, input, &output);
+        output.extend_from_slice(checksum.as_bytes());
+        *self.fallback.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(output)
     }
 }
 
@@ -270,17 +291,29 @@ fn cached(
     .concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
+        fallback: std::sync::Mutex::new(None),
         id,
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+                if !PERSISTENCE_FAILED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %e, "shader cache unavailable, translating without persistence");
+                }
+                if let Some(shader) = converter.fallback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                    return Ok(shader);
+                }
+                break;
+            }
+            Err(e) => return Err(format!("{e:#}")),
+        };
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            std::fs::read(&path).ok().and_then(|b| verified(id, &input, &b).and_then(decode))
         };
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -435,6 +468,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     }
     let stage = *STAGES.get(r.word()? as usize)?;
     let dxil = r.list()?;
+    if dxil.is_empty() { return None; }
     let n = r.word()? as usize;
     let mut user_data = Vec::with_capacity(n.min(256));
     for _ in 0..n {
@@ -511,4 +545,44 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    #[test]
+    fn unavailable_cache_returns_the_first_translation() {
+        let root = std::env::temp_dir().join(format!("kestrel-cache-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cache = Cache::open(&root).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        // Force creation of the entry directory to fail after conversion.
+        std::fs::File::create_new(&root).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = cached(&cache, "ps", &[0; 32], false, false, &[0; 32], b"input", |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(HostShader {
+                stage: HwStage::Ps,
+                dxil: vec![1],
+                user_data: vec![], samplers: vec![], static_samplers: vec![],
+                root_cbvs: vec![], root_srvs: vec![], root_uavs: vec![],
+                root_indexed_views: vec![], half_views: vec![], half_accesses: 0,
+                lds_meetings: [0; 2], constant_reads: vec![], slot_views: vec![],
+            })
+        });
+        std::fs::remove_file(root).unwrap();
+        assert_eq!(result.unwrap().dxil, vec![1]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stale_shader_input_and_partial_writes_are_misses() {
+        let mut bytes = b"contents".to_vec();
+        bytes.extend_from_slice(shader_checksum("ps", b"key", &bytes).as_bytes());
+        assert_eq!(verified("ps", b"key", &bytes), Some(&b"contents"[..]));
+        assert!(verified("ps", b"old", &bytes).is_none());
+        for len in 0..bytes.len() {
+            assert!(verified("ps", b"key", &bytes[..len]).is_none());
+        }
+    }
 }

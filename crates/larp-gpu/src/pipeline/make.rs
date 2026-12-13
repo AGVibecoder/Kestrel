@@ -1075,6 +1075,7 @@ fn preload_variants(keep: bool, build: bool, used_only: bool) -> bool {
 /// Compile all includes every graphics variant. Selective modes use the
 /// previously requested variants to keep the startup workload smaller.
 fn listed() {
+    super::commit::refresh();
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
@@ -1164,6 +1165,14 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 static PHASES_READY: AtomicBool = AtomicBool::new(false);
+static BUILDING_PHASES: AtomicBool = AtomicBool::new(false);
+
+/// Enter pressure control before constructors enqueue their first PSO.
+/// The watchdog's AT_PHASES flag is only for the subsequent wait.
+pub fn begin_render_phases() {
+    BUILDING_PHASES.store(true, Ordering::Release);
+    refresh_commit();
+}
 
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
@@ -1182,12 +1191,14 @@ pub fn wait_until_all_made() {
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
+    refresh_commit();
     while (keep_all() && holding_input() && !LISTED_QUEUED.load(Ordering::Acquire))
         || WAITING.load(Ordering::Acquire) > 0
     {
         std::thread::sleep(Duration::from_millis(50));
     }
     PHASES_READY.store(true, Ordering::Release);
+    BUILDING_PHASES.store(false, Ordering::Release);
     AT_PHASES.store(false, Ordering::Relaxed);
     tracing::info!(
         kept_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
@@ -1200,7 +1211,30 @@ pub fn wait_until_all_made() {
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
-static FINISHED: AtomicU64 = AtomicU64::new(0);
+static FINISHED: Mutex<u64> = Mutex::new(0);
+
+fn startup() -> bool {
+    holding_input() || BUILDING_PHASES.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn may_wait_for_writer() -> bool {
+    startup() && BACKGROUND.get()
+}
+
+fn complete(finished: &Mutex<u64>, waiting: &AtomicU64) -> bool {
+    let mut made = finished.lock().unwrap_or_else(|e| e.into_inner());
+    *made += 1;
+    waiting.fetch_sub(1, Ordering::Release) == 1
+}
+
+fn counts() -> (u64, u64) {
+    let made = FINISHED.lock().unwrap_or_else(|e| e.into_inner());
+    (*made, WAITING.load(Ordering::Relaxed))
+}
 
 /// One left the queue made: counted out of [`WAITING`] if it was counted
 /// in (one the chunk loader made ahead was not, [`ahead`]).
@@ -1208,8 +1242,11 @@ fn finished(p: &Pending) {
     if p.counted.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
         return;
     }
-    FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+    let last = complete(&FINISHED, &WAITING);
+    if startup() && super::commit::completed() {
+        refresh_commit();
+    }
+    if last {
         say_drained();
     }
 }
@@ -1224,20 +1261,23 @@ fn progress() {
     const SHOWN_FROM: u64 = 10;
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
         // What was finished when the batch began, and since when the queue is empty.
-        let mut batch_from = FINISHED.load(Ordering::Relaxed);
+        let mut batch_from = 0;
         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, String)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let (completed, waiting) = counts();
+            let made = completed.saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if startup() && waiting != 0 {
+                refresh_commit();
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY
@@ -1256,7 +1296,7 @@ fn progress() {
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
-                    batch_from = FINISHED.load(Ordering::Relaxed);
+                    batch_from = completed;
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
@@ -1446,7 +1486,7 @@ impl Queue {
     }
 
     /// The next to make and the state it was taken at.
-    fn pop(&mut self) -> Option<(Arc<Pending>, u8)> {
+    fn pop(&mut self, throttle: bool) -> Option<(Arc<Pending>, u8)> {
         // An entry can have been claimed by a title thread ([`claim`]), asked
         // for since, or dropped by the chunks ([`drop_ahead`]): passed over.
         fn front(q: &mut VecDeque<Arc<Pending>>, state: u8) -> bool {
@@ -1465,7 +1505,7 @@ impl Queue {
             (self.near.pop_front()?, NEAR)
         } else if busy(1) < FAR_WORKERS && !front(&mut self.near, NEAR) && front(&mut self.far, FAR) {
             (self.far.pop_front()?, FAR)
-        } else if front(&mut self.queued, QUEUED) {
+        } else if !throttle && front(&mut self.queued, QUEUED) {
             (self.queued.pop_front()?, QUEUED)
         } else {
             return None;
@@ -1505,10 +1545,22 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
+fn refresh_commit() {
+    if super::commit::refresh() {
+        // Pair with the mutex protecting pop/wait so recovery cannot be lost.
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        AVAILABLE.notify_all();
+    }
+}
+
 fn next() -> (Arc<Pending>, u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        // The last busy worker can always take another job. Requested and
+        // Atlas work bypass this throttle. Never consume a deferred entry.
+        let throttle = startup() && super::commit::limited() && BUSY.load(Ordering::Relaxed) != 0;
+        if let Some(p) = queue.pop(throttle) {
+            BUSY.fetch_add(1, Ordering::Relaxed);
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1583,11 +1635,12 @@ fn workers() -> bool {
                         let asked = Instant::now();
                         let (p, state) = next();
                         let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
                         if state == REQUESTED {
                             timed_make(&p, false);
                         } else {
+                            BACKGROUND.set(state == QUEUED);
                             p.make();
+                            BACKGROUND.set(false);
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -2122,10 +2175,15 @@ pub(super) fn window(prev: &mut HashMap<usize, u64>, frames: u64) -> Window {
 /// it waits for the blob writer before leaving.
 fn preload_done(made: u64) {
     super::blobs::save_created();
-    // The blobs are written by their own thread: give it time to drain.
-    std::thread::sleep(Duration::from_secs(
-        std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
-    ));
+    let timeout = std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+    if !super::blobs::flush(Duration::from_secs(timeout)) {
+        tracing::error!("pipelines: preload cache incomplete, writer failed or timed out");
+        std::process::exit(1);
+    }
+    if !super::blobs::complete() {
+        tracing::warn!(made, "pipelines: preload partial, some cache entries could not be persisted");
+        std::process::exit(2);
+    }
     tracing::info!(made, "pipelines: preload done, leaving");
     std::process::exit(0);
 }
@@ -2188,5 +2246,47 @@ mod tests {
         assert_eq!(other(Some("on,4cc64e0e379e2541")), vec![AMD_MESH_RX9000, AMD_MESH_ASKED]);
         // Duplicates once; words and short hashes not understood are passed over.
         assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz,1234")), vec![AMD_MESH_RX9000]);
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_completion_has_one_last_job_and_consistent_totals() {
+        let finished = Mutex::new(0);
+        let waiting = AtomicU64::new(4096);
+        let drained = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..1024 {
+                        if complete(&finished, &waiting) {
+                            drained.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let done = finished.lock().unwrap();
+                        assert_eq!(*done + waiting.load(Ordering::Relaxed), 4096);
+                    }
+                });
+            }
+        });
+        assert_eq!(drained.load(Ordering::Relaxed), 1);
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn throttled_queue_preserves_preload_work_and_serves_requests() {
+        let mut queue = Queue::new();
+        let preload = Arc::new(Pending::new(Vec::new(), None));
+        let demand = Arc::new(Pending::new(Vec::new(), None));
+        assert_eq!(queue.push(&preload, QUEUED), Some(true));
+        assert!(queue.pop(true).is_none());
+        assert_eq!(queue.push(&demand, REQUESTED), Some(true));
+        assert_eq!(queue.pop(true).unwrap().1, REQUESTED);
+        assert!(queue.pop(true).is_none());
+        assert_eq!(preload.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(false).unwrap().0, &preload));
+        assert!(queue.pop(false).is_none());
     }
 }

@@ -945,7 +945,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
+mod commit;
 /// The pipeline chunk loader (`LARP_CHUNKS=1`; Atlas Package v2.2, GPL-3.0-or-later).
 pub(crate) mod chunks;
 mod created;
@@ -1005,6 +1006,8 @@ pub fn feed_watchdog_at(at: usize) {
 pub fn holding_input() -> bool {
     make::holding_input()
 }
+
+pub use make::begin_render_phases;
 
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).

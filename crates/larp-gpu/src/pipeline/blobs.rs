@@ -108,11 +108,15 @@ fn vkd3d_host() -> Option<&'static str> {
             return None;
         }
         let Some(pso) = crate::indirect::own_pipeline() else {
-            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, disk blob reuse disabled");
             return None;
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
+            // SAFETY: the blob is live. A null or short buffer cannot identify the host.
+            if unsafe { blob.GetBufferSize() < 48 || blob.GetBufferPointer().is_null() } {
+                return None;
+            }
             // SAFETY: the blob's own bytes, alive until it is released.
             let bytes =
                 unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
@@ -121,7 +125,7 @@ fn vkd3d_host() -> Option<&'static str> {
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
         });
         let Some(header) = header else {
-            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
+            tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, disk blob reuse disabled");
             return None;
         };
         // FNV-1a, 64 bits.
@@ -150,7 +154,10 @@ pub(crate) fn save_created() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }
-        Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
+        Some(Err(e)) => {
+            COUNTS.write_failed.fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved");
+        }
         _ => {}
     }
 }
@@ -289,17 +296,83 @@ fn path_of(dir: &Path, name: &str) -> PathBuf {
     dir.join(&name[..split]).join(&name[split..])
 }
 
-/// An entry's header: [`TAG`], the blob's length (u64, little-endian) and
-/// the first 16 bytes of its blake3 hash; the blob follows.
-const TAG: &[u8; 8] = b"VICBLOB1";
-const HEADER: usize = 8 + 8 + 16;
+/// Bind disk entries to the actual adapter, driver, runtime and requested PSO.
+/// Kestrel has no separate warm manifest. Compute the module identity once at
+/// device creation, never on a draw (LarpCity #3062).
+static RUNTIME: OnceLock<Option<blake3::Hash>> = OnceLock::new();
 
-fn header(blob: &[u8]) -> [u8; HEADER] {
+pub(crate) fn identify_runtime(ids: Option<(u32, u32)>, driver: Option<i64>) {
+    RUNTIME.get_or_init(|| {
+        if crate::host::on_wine() {
+            return Some(blake3::hash(b"vkd3d-proton"));
+        }
+        let identity = ids.zip(driver).and_then(|((vendor, device), version)| {
+            Some(runtime_key(vendor, device, version, module("d3d12.dll")?, module("D3D12Core.dll")?))
+        });
+        if identity.is_none() {
+            tracing::warn!("pipeline cache: runtime identity unavailable, bypassing disk blobs");
+        } else {
+            tracing::info!("pipeline cache: verified D3D12 runtime identity");
+        }
+        identity
+    });
+}
+
+fn runtime() -> Option<&'static blake3::Hash> {
+    // Probe the Proton blob only once the indirect pipeline exists, and
+    // bind the header as well as the directory to its driver UUID.
+    if crate::host::on_wine() {
+        static PROTON: OnceLock<blake3::Hash> = OnceLock::new();
+        let host = vkd3d_host()?;
+        return Some(PROTON.get_or_init(|| blake3::hash(host.as_bytes())));
+    }
+    RUNTIME.get()?.as_ref()
+}
+
+fn module(name: &str) -> Option<blake3::Hash> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: NUL terminated name. Both modules remain loaded for the device lifetime.
+    let handle = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 32768];
+    // SAFETY: path contains the supplied number of writable UTF-16 code units.
+    let len = unsafe { GetModuleFileNameW(handle, path.as_mut_ptr(), path.len() as u32) } as usize;
+    if len == 0 || len >= path.len() {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    let mut file = std::fs::File::open(std::ffi::OsString::from_wide(&path[..len])).ok()?;
+    if std::io::copy(&mut file, &mut hash).ok()? == 0 {
+        return None;
+    }
+    Some(hash.finalize())
+}
+
+fn runtime_key(vendor: u32, device: u32, version: i64, loader: blake3::Hash, core: blake3::Hash) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&vendor.to_le_bytes()).update(&device.to_le_bytes()).update(&version.to_le_bytes());
+    hash.update(loader.as_bytes()).update(core.as_bytes()).finalize()
+}
+
+const TAG: &[u8; 8] = b"VICBLOB2";
+const HEADER: usize = 32;
+
+fn header(runtime: &blake3::Hash, name: &str, blob: &[u8]) -> [u8; HEADER] {
     let mut header = [0u8; HEADER];
     header[..8].copy_from_slice(TAG);
     header[8..16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
-    header[16..].copy_from_slice(&blake3::hash(blob).as_bytes()[..16]);
+    let mut h = blake3::Hasher::new();
+    h.update(runtime.as_bytes()).update(name.as_bytes()).update(blob);
+    header[16..].copy_from_slice(&h.finalize().as_bytes()[..16]);
     header
+}
+
+fn valid(runtime: &blake3::Hash, name: &str, bytes: &[u8]) -> bool {
+    bytes.len() > HEADER && bytes[..HEADER] == header(runtime, name, &bytes[HEADER..])
 }
 
 thread_local! {
@@ -311,7 +384,7 @@ thread_local! {
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`on_disk`]); `make` then sees the creation fail, and says
+/// writer after validation; `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
@@ -340,15 +413,6 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
-        return true;
-    }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
-}
-
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
@@ -361,6 +425,7 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
+    let Some(runtime) = runtime() else { return Found::Absent };
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
@@ -372,10 +437,7 @@ fn read(name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() >= HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+            let whole = valid(runtime, name, &bytes);
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
     };
@@ -473,14 +535,15 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && on_disk(name) {
+    let cached = read(name);
+    if WARMING.get().0 && matches!(cached, Found::Blob(_)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let (found, replace) = match cached {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -545,13 +608,17 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
+    if DIR.get().is_none() || runtime().is_none() {
         return Ok(pso);
     }
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
+        // SAFETY: query the live blob before constructing a non-null slice.
+        if unsafe { blob.GetBufferSize() == 0 || blob.GetBufferPointer().is_null() } {
+            return Arc::<[u8]>::from([]);
+        }
         // SAFETY: the blob's own bytes, alive until it is released.
         let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
         Arc::<[u8]>::from(bytes)
@@ -579,10 +646,45 @@ enum Job {
     Entry { name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
+    Flush(Sender<()>),
+}
+
+// Bound retained blobs independently of the size of the pipeline list.
+// An overloaded cache must never stall an in-game draw.
+static BUFFERED: AtomicU64 = AtomicU64::new(0);
+const MAX_BUFFERED: u64 = 128 * 1024 * 1024;
+
+fn reserve(counter: &AtomicU64, bytes: u64) -> bool {
+    counter.fetch_update(Relaxed, Relaxed, |n| n.checked_add(bytes).filter(|&v| v <= MAX_BUFFERED)).is_ok()
+}
+
+pub(super) fn flush(timeout: Duration) -> bool {
+    let (tx, rx) = channel();
+    send(Job::Flush(tx)) && acknowledged(rx, timeout, &COUNTS.write_failed)
+}
+
+pub(super) fn complete() -> bool {
+    DIR.get().is_some() && runtime().is_some() && COUNTS.blob_failed.load(Relaxed) == 0
+        && !crate::shader_cache::persistence_failed()
+}
+
+fn acknowledged(rx: std::sync::mpsc::Receiver<()>, timeout: Duration, failures: &AtomicU64) -> bool {
+    rx.recv_timeout(timeout).is_ok() && failures.load(Relaxed) == 0
 }
 
 /// Hands `blob` to the writer.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+    let bytes = blob.len() as u64;
+    let began = Instant::now();
+    while !reserve(&BUFFERED, bytes) {
+        if bytes > MAX_BUFFERED || !super::make::may_wait_for_writer() || began.elapsed() > Duration::from_secs(10) {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!("pipeline cache: writer budget exhausted, using resident pipeline only");
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -590,6 +692,8 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
+        BUFFERED.fetch_sub(bytes, Relaxed);
+        COUNTS.write_failed.fetch_add(1, Relaxed);
         forget(name);
     }
 }
@@ -618,8 +722,10 @@ fn send(job: Job) -> bool {
                 match job {
                     Job::Entry { name, blob, replace } => {
                         write(&name, &blob, replace);
+                        BUFFERED.fetch_sub(blob.len() as u64, Relaxed);
                         forget(&name);
                     }
+                    Job::Flush(done) => { let _ = done.send(()); }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
@@ -650,15 +756,17 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension("tmp");
+    let Some(runtime) = runtime() else { return };
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&header(blob))?;
-            file.write_all(blob)
+            file.write_all(&header(runtime, name, blob))?;
+            file.write_all(blob)?;
+            file.sync_data()
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
     COUNTS.write.add(began.elapsed());
@@ -756,4 +864,59 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn flush_needs_acknowledgement_and_no_write_errors() {
+        let failures = AtomicU64::new(0);
+        let (_tx, rx) = channel();
+        assert!(!acknowledged(rx, Duration::ZERO, &failures));
+        for n in [0, 1] {
+            let (tx, rx) = channel();
+            failures.store(n, Relaxed);
+            tx.send(()).unwrap();
+            assert_eq!(acknowledged(rx, Duration::ZERO, &failures), n == 0);
+        }
+    }
+
+    #[test]
+    fn writer_budget_recovers_after_a_slow_write() {
+        let used = AtomicU64::new(0);
+        assert!(reserve(&used, MAX_BUFFERED));
+        assert!(!reserve(&used, 1));
+        assert!(!reserve(&used, u64::MAX));
+        used.fetch_sub(MAX_BUFFERED, Relaxed);
+        assert!(reserve(&used, 1));
+    }
+
+    #[test]
+    fn only_complete_matching_entries_can_skip_creation() {
+        let hash = blake3::hash;
+        let key = runtime_key(1, 2, 3, hash(b"a"), hash(b"b"));
+        let mut bytes = header(&key, "pso", b"payload").to_vec();
+        bytes.extend_from_slice(b"payload");
+        assert!(valid(&key, "pso", &bytes));
+        for n in 0..bytes.len() {
+            assert!(!valid(&key, "pso", &bytes[..n]));
+        }
+        assert!(!valid(&key, "pso", &header(&key, "pso", b"")));
+        assert!(!valid(&key, "other", &bytes));
+        for stale in [
+            runtime_key(1, 2, 4, hash(b"a"), hash(b"b")),
+            runtime_key(1, 3, 3, hash(b"a"), hash(b"b")),
+            runtime_key(1, 2, 3, hash(b"x"), hash(b"b")),
+            runtime_key(1, 2, 3, hash(b"a"), hash(b"x")),
+        ] {
+            assert!(!valid(&stale, "pso", &bytes));
+        }
+        for i in 0..bytes.len() {
+            bytes[i] ^= 1;
+            assert!(!valid(&key, "pso", &bytes));
+            bytes[i] ^= 1;
+        }
+    }
 }

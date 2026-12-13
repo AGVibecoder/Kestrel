@@ -3540,7 +3540,9 @@ namespace GameLauncher
                         UpdatePlayback();
                         bool wasBuilding = _buildingCache;
                         _buildingCache = false;
-                        ShowStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
+                        string status = !wasBuilding ? "Game closed" : code == 0 ? "Shader cache built"
+                            : code == 2 ? "Shader cache partially built" : "Shader cache build failed";
+                        ShowStatus(status + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
                         RefreshPlayButton();
                     }));
                 };
