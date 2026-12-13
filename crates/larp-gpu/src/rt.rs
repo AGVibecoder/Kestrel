@@ -282,11 +282,8 @@ fn make_ready() -> Option<Ready> {
         return None;
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let (counts, _mapping) = count_buffer(host)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     Some(Ready {
         device,
@@ -295,7 +292,7 @@ fn make_ready() -> Option<Ready> {
         empty,
         counts,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data: _mapping.unwrap(),
         copies,
     })
 }
@@ -345,6 +342,55 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+// Adapted from SteamEngineAmur, larpcity/larp #2335. GPU-only
+// counters need no CPU mapping. The committed DEFAULT allocation uses
+// D3D12's normal zero initialization. Keep the existing mapped path
+// for CPU sampling and adapters refusing a local allocation.
+fn count_buffer(host: &crate::host::Host) -> Option<(ID3D12Resource, Option<usize>)> {
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    let pool = crate::hostmem::Pool::RayTracing;
+    #[cfg(not(feature = "diagnostics"))]
+    if let Some(buffer) = host.uav_buffer(pool, bytes) {
+        return Some((buffer, None));
+    }
+    let (buffer, data) = host.shared_buffer(pool, bytes)?;
+    // SAFETY: fresh mapping of exactly this many bytes, before submission.
+    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    Some((buffer, Some(data as usize)))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12, no game"]
+fn count_buffer_matches_readback_and_survives_list_use() {
+    let host = host().unwrap();
+    let list = host.new_list().unwrap();
+    for _ in 0..8 {
+        let (buffer, mapping) = count_buffer(host).unwrap();
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: live resource and output storage. No GPU work in flight.
+        unsafe {
+            buffer.GetHeapProperties(Some(&mut heap), None).unwrap();
+            let desc = buffer.GetDesc();
+            assert_eq!(desc.Width, u64::from(COUNTS_DWORDS) * 4);
+            assert!(desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+            assert_ne!(buffer.GetGPUVirtualAddress(), 0);
+            if cfg!(feature = "diagnostics") {
+                assert_eq!(heap.Type, D3D12_HEAP_TYPE_CUSTOM);
+                let words = std::slice::from_raw_parts(mapping.unwrap() as *const u32, COUNTS_DWORDS as usize);
+                assert!(words.iter().all(|&v| v == 0));
+            } else {
+                assert_eq!(heap.Type, D3D12_HEAP_TYPE_DEFAULT);
+                assert!(mapping.is_none());
+            }
+        }
+        list.keep(&buffer);
+        assert!(list.kept_for_test(&buffer));
+    }
+    list.release();
+}
+
 
 // ---- the pool ----
 
