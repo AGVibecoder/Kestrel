@@ -86,6 +86,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|n| n.is_finite())
             .map(|n| n.clamp(200.0, 10_000.0));
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
