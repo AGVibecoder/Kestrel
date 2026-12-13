@@ -479,6 +479,23 @@ namespace GameLauncher
         private Border _playButton;
         private TextBlock _playLabel;
         private TextBlock _status;
+        private Button _reportButton;
+        private bool _launchFailed;
+
+        internal static void PaintReport(Button button, bool failed)
+        {
+            if (button == null) return;
+            button.Background = failed ? Pal.Amber : Pal.Panel;
+            button.Foreground = failed ? Brushes.Black : Pal.Text;
+            button.FontWeight = failed ? FontWeights.Bold : FontWeights.Normal;
+        }
+
+        private void LaunchStatus(string text, Brush brush, bool failed)
+        {
+            _launchFailed = failed;
+            PaintReport(_reportButton, failed);
+            ShowStatus(text, brush);
+        }
         private TextBlock _logTail;
         private string _statusText = "Ready";
         private Brush _statusBrush = Pal.Green;
@@ -2903,7 +2920,7 @@ namespace GameLauncher
                 {
                     Message("Imported " + srcFiles + " save file(s) from:\n" + srcSaves + backupNote);
                 }
-                ShowStatus("Imported " + srcFiles + " save file(s)" + iniNote + ".", Pal.Green);
+                LaunchStatus("Imported " + srcFiles + " save file(s)" + iniNote + ".", Pal.Green, false);
                 if (_page == "settings") Show("settings");
                 else if (_page == "setup") Redraw();
             }
@@ -3344,6 +3361,7 @@ namespace GameLauncher
             }
             if (!File.Exists(_appExe))
             {
+                LaunchStatus("Kestrel runtime missing", Pal.Amber, true);
                 Message("bin\\" + Brand.Exe + " is missing from " + _appDir + ".");
                 return;
             }
@@ -3507,7 +3525,7 @@ namespace GameLauncher
             if (env["LARP_CHUNKS"] == "1" || env["LARP_MIDLAYER_BUDGET"] == "1" || env["LARP_TEX_LINKS"] == "1")
             {
                 try { SeedAtlasTables(System.IO.Path.Combine(cacheDir, "pipelines")); }
-                catch (Exception ex) { ShowStatus("Cannot prepare Atlas tables: " + ex.Message, Pal.Red); return; }
+                catch (Exception ex) { LaunchStatus("Cannot prepare Atlas tables: " + ex.Message, Pal.Red, true); return; }
             }
 
             try
@@ -3540,7 +3558,7 @@ namespace GameLauncher
                         UpdatePlayback();
                         bool wasBuilding = _buildingCache;
                         _buildingCache = false;
-                        ShowStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber);
+                        LaunchStatus((wasBuilding ? "Shader cache built" : "Game closed") + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber, code != 0);
                         RefreshPlayButton();
                     }));
                 };
@@ -3550,11 +3568,12 @@ namespace GameLauncher
                 _running = proc; if(!preloadOnly)StartArtwork(proc, wideOutput); UpdatePlayback();
                 _buildingCache = preloadOnly;
                 WatchAmdCache(proc, lockedBefore);
-                ShowStatus(preloadOnly ? "Building the shader cache: it closes by itself when done" : "Running", Pal.Text);
+                LaunchStatus(preloadOnly ? "Building the shader cache: it closes by itself when done" : "Running", Pal.Text, false);
                 RefreshPlayButton();
             }
             catch (Exception ex)
             {
+                LaunchStatus("Launch failed (" + ex.HResult + ")", Pal.Amber, true);
                 Message("The game did not start:\n" + ex.Message);
             }
         }
@@ -3909,14 +3928,18 @@ namespace GameLauncher
         private void ShowIssueReport()
         {
             var logs = ReadIssueLogs();
+            var work = System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
+            var transform = PresentationSource.FromVisual(this).CompositionTarget.TransformFromDevice;
+            double availableHeight = work.Height * transform.M22;
+            double availableWidth = work.Width * transform.M11;
             var dialog = new Window
             {
                 Title = "Report a problem to GitHub",
                 Owner = this,
-                Width = 620,
-                Height = 650,
-                MinWidth = 540,
-                MinHeight = 560,
+                Width = Math.Min(620, availableWidth),
+                Height = Math.Min(650, availableHeight),
+                MinWidth = Math.Min(540, availableWidth),
+                MinHeight = Math.Min(560, availableHeight),
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 ResizeMode = ResizeMode.CanResize,
                 Background = Pal.Bg,
