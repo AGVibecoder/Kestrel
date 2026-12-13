@@ -1,14 +1,37 @@
-# Kestrel 2.1.1
-
-**New installations start with Game Default · Native.** Confirm your display resolution for 1:1 rendering with upscaling, anti-aliasing and frame generation off.
+# Kestrel 3.0
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
 **[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
 
+## Getting started
+
+Fresh installations open **Easy Setup** with **Recommended** selected. Choose the game folder, check your resolution and select **Finish setup**. Returning players go straight to Play after completing setup. To try the new defaults, open **Setup → Easy → Recommended**.
+
+There are a lot of settings in 3.0. Start with a preset and adjust resolution, frame generation and upscaling to suit your PC. I’ll keep tuning these settings and plan to release GPU-specific presets for at least the **AMD RDNA 3 family**. Those presets are still in development.
+
+| Setting | Recommended starting point |
+|---|---|
+| Resolution | Match your display |
+| Frame generation | Off for responsive controls |
+| Upscaler | AMD FSR, Native quality, sharpening 1 |
+| Frame rate | Cap off, Desired FPS 60 |
+| Graphics | Series X, lighter shadows and volumetrics, low reflections, default textures |
+| Pipelines | Compile All, High threads |
+
+For more FPS, try FSR Quality or a lower resolution. With GPU headroom, try 3840×2160 on a 1920×1080 display or 5120×2160 on a 2560×1080 ultrawide. Doubling each dimension renders four times as many pixels. GTA’s own TAA is off. FSR Native still applies its own anti-aliasing. Choose **Upscaler Off · 1:1** to skip both.
+
+## Changes since 2.1.1
+
+- **Launcher**. Easy and Advanced setup, a preset card at the top, custom presets in Advanced, independent width and height resizing, and a visible Report issue button on the main screen. The music panel keeps its space during playback changes.
+- **Display and controls**. Separate Desired FPS and FPS cap controls, HDR brightness controls, 3840×1200 support and automatic Hor+. F1 limits editing to unlocked live settings. Mouse side-button and trigger bindings have been corrected.
+- **Pipeline preparation**. Cache validation, memory-pressure controls during preload and 59 additional graphics states with their quad-mask variants. The game waits for queued work before gameplay. Unseen states can still need work later. Diagnostics now separate driver loads, uncached calls and waits.
+- **Rendering and stability**. Updates to buffer views, FP16 interpolation, upload and staging reuse, texture readbacks, storage cancellation and GPU memory handling. Alias sharing stays disabled. Optional diagnostics help correlate input transitions and streaming pressure with long frames.
+- **Compatibility**. OptiScaler conflict detection, XeSS initialization tests and neural runtime checks are preparatory work. 3.0 does not bundle these as new playable rendering modes. Weather recovery remains opt-in.
+
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 2.1.1 |
+| Component | Recommended for Kestrel 3.0 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -24,7 +47,7 @@ These are recommended hardware targets. Minimum specs and performance at each re
 
 1. Close older instances and run the installer in a writable folder. Keep a backup of existing saves before changing versions.
 2. Select your unpacked game folder or `game_scarlett_master.exe`. No game files, personal paths, saves or learned caches are included.
-3. Check **Resolution** and choose **Finish setup**, then **Play**. Kestrel selects the primary display resolution when it matches a listed size. Use **Next** for advanced setup.
+3. Check **Resolution** and choose **Finish setup**, then **Play**. Kestrel selects the primary display resolution when it matches a listed size. Choose **Advanced** to see all settings.
 4. Let the initial shader and pipeline preparation finish. Cache creation can take several minutes. Some game states can still require more work later.
 
 <details>
@@ -39,13 +62,13 @@ Choose your game folder and confirm the resolution. In borderless mode, match th
 | Display mode | Borderless |
 | Frame rate cap, V-Sync and HDR | Off |
 | Ultrawide view (Hor+) | On automatically for resolutions wider than 16:9 |
-| Upscaler | Off (1:1) |
+| Upscaler | AMD FSR Native (1:1) |
 | Frame generation | Off |
 | Keep the HUD sharp | Off |
 | Texture detail | Default (set in game) |
 | Exposure | Set in game |
 | Ray tracing | On |
-| Light RT & Volumetrics | Off |
+| Light RT & Volumetrics | On |
 | Neural rendering | Off |
 | Shader compiling | Compile all |
 | Compile threads | High |
@@ -54,7 +77,7 @@ Choose your game folder and confirm the resolution. In borderless mode, match th
 | High FPS tweaks | Off |
 | Draw distance, small-object culling, grass, trees, vehicle bias, vehicle HD and particles | Set in game |
 
-Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Applying the preset leaves these two switches unchanged.
+Under **Performance**, set **Native FP16 math** to **Auto** and enable **Fast byte and register selection**. These are fresh-install defaults. Recommended restores these values.
 
 For more FPS, try **High FPS**. For 2/3 scale with frame generation off, choose **Game Default**.
 
@@ -77,7 +100,7 @@ On the observed Series X profile, reflection quality shows **Default (Low)** whe
 
 ## Presets and display
 
-Quick presets and Setup list Game Default · Native, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Both native presets turn off Keep the HUD sharp. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
+Quick presets and Setup list Recommended, Game Default · Native, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Both native presets turn off Keep the HUD sharp. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
 
 ## Native rendering and frame generation
 
@@ -147,7 +170,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 2.1.1.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [2.1.1 notes](docs/2.1.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 3.0.0.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [3.0 notes](docs/3.0.md) for rendering and startup details.
 
 ## Transferring Your Savefile
 

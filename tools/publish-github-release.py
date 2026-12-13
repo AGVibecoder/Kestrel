@@ -7,10 +7,10 @@ Examples:
   python tools/publish-github-release.py --version v1.1 --pack-only
 
   # Update existing release v1.1 asset on GitHub:
-  python tools/publish-github-release.py --version v1.1
+  python tools/publish-github-release.py --version v1.1 --pipeline-log play.log
 
-  # Also recompile portable x86-64-v3 kestrel.exe before publishing v1.1:
-  python tools/publish-github-release.py --version v1.1 --rebuild-engine
+  # Recompile a local portable x86-64-v3 test candidate:
+  python tools/publish-github-release.py --version v1.1 --rebuild-engine --pack-only
 """
 import argparse
 import hashlib
@@ -212,11 +212,18 @@ def main():
     ap.add_argument("--pack-only", action="store_true", help="Build locally without uploading to GitHub")
     ap.add_argument("--skip-launcher-build", action="store_true", help="Use existing launcher/out/Kestrel Launcher.exe")
     ap.add_argument("--rebuild-engine", action="store_true", help="Recompile portable x86-64-v3 kestrel.exe first")
+    ap.add_argument("--pipeline-log", help="Completed gameplay log from the exact release engine")
     args = ap.parse_args()
+    if not args.pack_only and not args.pipeline_log:
+        ap.error("Public releases require --pipeline-log. Use --pack-only for local testing.")
     args.version = args.version.strip()
 
     if args.rebuild_engine:
         rebuild_portable_engine()
+    if not args.pack_only:
+        from pathlib import Path
+        from pipeline_gate import verify
+        verify(Path(args.pipeline_log).read_text(encoding="utf-8", errors="replace"), Path(PORTABLE_ENGINE_EXE))
     if not args.skip_launcher_build:
         rebuild_launcher(args.version)
 

@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v2.1.1";
+        public const string Version = "v3.0.0";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -106,7 +106,7 @@ namespace GameLauncher
 
             // Display
             Add("resolution", "Resolution", Kind.Choice, "Title Default",
-                "The size the game renders and shows. Ultrawide resolutions automatically expand the field of view. 5120x2160 renders more pixels than 4K.",
+                "For extra sharpness, try double resolution. Four times the pixels can lower FPS.\n1920×1080 → 3840×2160      •      2560×1080 → 5120×2160",
                 C("Game default", "Title Default"), C("1280 x 720", "1280x720"), C("1664 x 936", "1664x936"),
                 C("1920 x 1080", "1920x1080"), C("1920 x 1200", "1920x1200"), C("2560 x 1080", "2560x1080"),
                 C("2560 x 1440", "2560x1440"), C("2560 x 1600", "2560x1600"), C("3440 x 1440", "3440x1440"),
@@ -116,8 +116,11 @@ namespace GameLauncher
                 "Borderless is a window the size of the screen: quick to alt-tab out of.",
                 C("Borderless", "borderless"), C("Fullscreen", "fullscreen"), C("Windowed", "windowed"));
             Add("fps", "Frame rate cap", Kind.Choice, "off",
-                "The game's own frame rate target. Off uncaps the frame rate (uses the engine's 240 fps ceiling).",
-                C("Off", "off"), C("120 fps", "120"), C("60 fps", "60"), C("40 fps", "40"), C("30 fps", "30"));
+                "Off uses the highest supported cap (240 fps). V-Sync can still limit the frame rate.",
+                C("Off (240 fps)", "off"), C("120 fps", "120"), C("60 fps", "60"), C("40 fps", "40"), C("30 fps", "30"));
+            Add("desired_fps", "Desired FPS", Kind.Choice, InGame,
+                "Off leaves the game's preference unchanged. A selected value applies on launch. Its effect on performance is unverified.",
+                C("Off", InGame), C("30 fps", "30"), C("40 fps", "40"), C("60 fps", "60"));
             Toggle("vsync", "V-Sync", false, "No tearing; caps the frame rate at the screen's refresh rate.");
             Toggle("hdr", "HDR", false, "HDR10 output requires Windows HDR. Restart the game after changing HDR settings.");
             Add("hdr_paper_white", "HDR interface brightness", Kind.Choice, "150",
@@ -129,7 +132,7 @@ namespace GameLauncher
 
             // Graphics
             Add("upscaler", "Upscaler", Kind.Choice, InGame,
-                "Off requests 1:1 at full resolution. Game Default uses the game’s 2/3 scale. AMD FSR renders below your resolution and rebuilds the picture: more fps. FSR 4 is used on cards that have it, else FSR 3.1.",
+                "Choose AMD FSR with Native quality for a crisp 1:1 picture. FSR Native applies its own anti-aliasing. Off · 1:1 also disables that pass. Game preset renders at 67%.",
                 G(), C("AMD FSR", "fsr"), C("Off · 1:1", "off"), C("Game preset · 67%", "game"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
             Add("upscaler_mode", "Upscaler quality", Kind.Choice, InGame,
                 "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
@@ -138,7 +141,7 @@ namespace GameLauncher
             Add("sharpening", "Sharpening", Kind.Choice, InGame, "How much the upscaled picture is sharpened.",
                 G(), C("Off", "off"), C("0.1"), C("0.2"), C("0.3"), C("0.4"), C("0.5"), C("0.6"), C("0.7"), C("0.8"), C("0.9"), C("1"));
             Add("frame_generation", "Frame generation", Kind.Choice, InGame,
-                "Off skips frame generation setup, capture and presentation. Choose Set in game to allow live changes. Generated frames require an upscaler.",
+                "We recommend Off for the most responsive controls. Choose 2× or higher for smoother motion with a compatible upscaler.",
                 G(), C("Off", "off"), C("2x"), C("3x"), C("4x"));
             Add("frame_generator", "Frame generator", Kind.Choice, InGame,
                 "AMD FSR makes one frame between two real ones (2x). The built-in generator goes up to 4x on any card.",
@@ -408,7 +411,7 @@ namespace GameLauncher
 
         internal static string Configure21(System.Collections.Specialized.StringDictionary env, Func<string, string> get)
         {
-            var note = "Kestrel 2.1.1";
+            var note = "Kestrel 3.0.0";
             foreach (string key in new[] { "KESTREL_RT_SITES", "LARP_TEXTURE_AT_CACHE", "LARP_COPY_MEMO", "LARP_DESCRIPTOR_STRIPES" })
             {
                 env[key] = get(key.ToLowerInvariant()) == "0" ? "0" : "1";
@@ -574,6 +577,7 @@ namespace GameLauncher
                 Content = BuildShell();
                 return;
             }
+            InitializeRecommended();
             LoadSettings();
             LoadGraphicsDefaults();
             if (PerformanceRules.Resolve(_s, null)) SaveSettings();
@@ -662,7 +666,7 @@ namespace GameLauncher
         {
             var values = ReadGameValues();
             if (values == null) return;
-            foreach (var m in RtSettingMap)
+            foreach (var m in GameSettingMap)
             {
                 string v;
                 if (values.TryGetValue(m[1], out v))
@@ -948,7 +952,7 @@ namespace GameLauncher
             switch (tab)
             {
                 case "game": return new[] { "game_dir", "console" };
-                case "display": return new[] { "resolution", "display_mode", "fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
+                case "display": return new[] { "resolution", "display_mode", "fps", "desired_fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
                 case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
@@ -1819,8 +1823,9 @@ namespace GameLauncher
         private TextBlock _warnings;
         private TextBlock _folderCheck;
 
-        private static readonly string[][] RtSettingMap =
+        private static readonly string[][] GameSettingMap =
         {
+            new[] { "desired_fps", "desired_fps" },
             new[] { "rt_sun_shadows", "rt_directional_shadows" },
             new[] { "rt_local_shadows", "rt_local_shadows" },
             new[] { "rt_lod_light_shadows", "rt_lod_light_shadows" },
@@ -1876,7 +1881,7 @@ namespace GameLauncher
                 UpdateGameSettingsIni(on ? HighFpsGameIni : RecommendedGameIni);
                 foreach (var p in on ? HighFpsGameIni : RecommendedGameIni)
                 {
-                    foreach (var m in RtSettingMap)
+                    foreach (var m in GameSettingMap)
                         if (string.Equals(m[1], p[0], StringComparison.OrdinalIgnoreCase))
                             _s[m[0]] = on ? p[1] : Opts.InGame;
                 }
@@ -1977,12 +1982,13 @@ namespace GameLauncher
             }
             else
             {
-                foreach (var m in RtSettingMap)
+                foreach (var m in GameSettingMap)
                 {
                     if (string.Equals(m[0], key, StringComparison.OrdinalIgnoreCase))
                     {
                         string v = Get(key);
                         UpdateGameSettingsIni(new[] { new[] { m[1], v == Opts.InGame ? "default" : v } });
+                        if (key == "desired_fps") break;
                         if (v != Opts.InGame && Array.IndexOf(RtOnlyKeys, key) >= 0 && Get("allow_rt") == "0")
                         {
                             _s["allow_rt"] = "1";
@@ -1999,8 +2005,8 @@ namespace GameLauncher
                     }
                 }
             }
-            if (key == "upscaler" || key == "frame_generation") needRefresh = true;
-            if ((key == "frame_generation" || key == "upscaler" || key == "neural") && _page == "setup") { Redraw(); return; }
+            if (key == "upscaler" || key == "frame_generation" || key == "resolution") needRefresh = true;
+            if (_page == "setup" && (needRefresh || key == "console" || key == "neural" || key == "upscaler_mode")) { Redraw(); return; }
             if ((needRefresh || key == "console") && _page == "settings") { Show("settings"); return; }
             if (_warnings != null) UpdateWarnings();
             if (_folderCheck != null && key == "game_dir") UpdateFolderCheck();
@@ -2146,7 +2152,7 @@ namespace GameLauncher
             pairs.Add(new[] { "upscaler_mode", native ? "native" : Opts.InGame });
             foreach (string key in "sharpening texture_detail exposure frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
                 pairs.Add(new[] { key, Opts.InGame });
-            foreach (var m in RtSettingMap) pairs.Add(new[] { m[0], Opts.InGame });
+            foreach (var m in GameSettingMap) pairs.Add(new[] { m[0], Opts.InGame });
             pairs.AddRange(new[] {
                 new[] { "upscaler", native ? "off" : "game" }, new[] { "hudless_fg", "0" },
                 new[] { "frame_generation", "off" }, new[] { "neural", "off" },
@@ -2159,7 +2165,7 @@ namespace GameLauncher
         private string[][] GameGraphicsDefaults(bool native)
         {
             var keys = new HashSet<string>(("upscaler upscaler_mode upscaler_sharpening exposure frame_generation frame_generator neural_rendering neural_sync neural_style neural_strength neural_preset neural_follow_motion texture_detail scaling_mode motion_blur motion_blur_limit motion_blur_scale gamma directional_shadow_quality desired_fps vehicle_max_texture_quality").Split(' '), StringComparer.OrdinalIgnoreCase);
-            foreach (var m in RtSettingMap) keys.Add(m[1]);
+            foreach (var m in GameSettingMap) keys.Add(m[1]);
             foreach (var m in RecommendedDetailGameIni) keys.Add(m[0]);
             string file = System.IO.Path.Combine(_appDir, "data", "7952987A", "settings.ini");
             if (File.Exists(file))
@@ -2306,8 +2312,80 @@ namespace GameLauncher
             new[] { "particle_quality", "medium" }
         };
 
-        private static readonly string[][] InitialSettings = GameProfile(true)
-            .Concat(BaseSettings).GroupBy(pair => pair[0]).Select(group => group.First()).ToArray();
+        // The 2.1 profile. Resolution, personal controls, paths and audio stay local.
+        private static readonly string[][] InitialSettings = BuildRecommended();
+
+        private static string[][] BuildRecommended()
+        {
+            var profile = BaseSettings.ToDictionary(p => p[0], p => p[1]);
+            foreach (var p in GameProfile(true)) profile[p[0]] = p[1];
+            foreach (var p in HighFpsGameIni) profile[p[0]] = p[1];
+            profile["upscaler"] = "fsr";
+            profile["upscaler_mode"] = "native";
+            profile["sharpening"] = "1";
+            profile["frame_generation"] = "off";
+            profile["hudless_fg"] = "0";
+            profile["frame_generator"] = "mvfg";
+            profile["desired_fps"] = "60";
+            profile["light_rt"] = "1";
+            profile["neural_card"] = "amd";
+            profile["chunks_max"] = "8000";
+            foreach (var key in "native_f16 tex_atlas shader_loop_exit shader_join_edges".Split(' ')) profile[key] = "auto";
+            foreach (var key in ("chunks chunks_active chunks_release tex_links midlayer_budget vram_line shader_d2 " +
+                "compute_chain compute_chain_tex barrier_coalesce sync_after_compute narrow_indirect scoped_copy_barrier " +
+                "rt_narrow_barriers rt_parallel_blas chunks_atlas one_queue diag_log diag_frames cpu_profile").Split(' ')) profile[key] = "0";
+            foreach (var key in ("chunks_lead fixed_state_cache host_ia_cache delta_root_constants empty_work_skip entry_cache " +
+                "upload_pool wddm_batch dma_copy_coalesce deep_barriers copy_batch_barriers kestrel_rt_sites larp_texture_at_cache " +
+                "larp_copy_memo larp_descriptor_stripes smart_split fast_permute").Split(' ')) profile[key] = "1";
+            return profile.Select(p => new[] { p.Key, p.Value }).ToArray();
+        }
+
+        private string[][] RecommendedGraphics()
+        {
+            var game = GameGraphicsDefaults(true).ToDictionary(p => p[0], p => p[1]);
+            foreach (var p in HighFpsGameIni) game[p[0]] = p[1];
+            game["desired_fps"] = "60";
+            game["directional_shadow_quality"] = "low";
+            game["upscaler"] = "fsr";
+            game["upscaler_mode"] = "native";
+            game["frame_generation"] = "off";
+            game["frame_generator"] = "mvfg";
+            return game.Select(p => new[] { p.Key, p.Value }).ToArray();
+        }
+
+        private bool RecommendedApplied()
+        {
+            var game = ReadGameValues();
+            if (game == null) return false;
+            foreach (var p in InitialSettings) {
+                // Older profiles delegate the multiplier to settings.ini.
+                if (p[0] == "frame_generation" && Get(p[0]) == Opts.InGame) continue;
+                if (!String.Equals(Get(p[0]), p[1], StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            foreach (var p in RecommendedGraphics()) {
+                // Explicit launcher overrides win over stale game-file scale and FG values.
+                if (p[0] == "upscaler_mode" || (p[0] == "frame_generation" && Get(p[0]) == "off")) continue;
+                string value;
+                if (!game.TryGetValue(p[0], out value)) value = "default";
+                if (!String.Equals(value, p[1], StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            return true;
+        }
+
+        private void ApplyRecommended()
+        {
+            if (_running != null) { Message("Close the game before applying Recommended."); return; }
+            var graphics = RecommendedGraphics();
+            UpdateGameSettingsIni(graphics);
+            if (ReadGameIniGroup(graphics) != true) { Message("Could not save Recommended. Check access to settings.ini."); return; }
+            ApplyPreset(InitialSettings, null);
+        }
+
+        private void InitializeRecommended()
+        {
+            if (File.Exists(_settingsIni) || ReadGameValues() != null) return;
+            ApplyRecommended();
+        }
 
         private readonly Dictionary<string,string> _defaultsX = new Dictionary<string,string>();
         private readonly Dictionary<string,string> _defaultsS = new Dictionary<string,string>();
@@ -2345,7 +2423,7 @@ namespace GameLauncher
         {
             var defaults = Get("console") == "Xbox Series S" ? _defaultsS : _defaultsX;
             string field = null;
-            foreach (var m in RtSettingMap) if (key == m[0]) field = m[1];
+            foreach (var m in GameSettingMap) if (key == m[0]) field = m[1];
             if (field == null) return null;
             string v;
             if (!defaults.TryGetValue(field, out v)) return "";
@@ -2356,6 +2434,7 @@ namespace GameLauncher
         {
             if (c.Value == Opts.InGame)
             {
+                if (o.Key == "desired_fps") return "Off";
                 string value = TitleDefault(o.Key);
                 if (o.Key == "upscaler") return "Auto (DLSS or FSR)";
                 if (value != null)
@@ -2441,12 +2520,7 @@ namespace GameLauncher
                 SyncGameGraphics();
                 SaveSettings();
             }
-            if (_page == "setup")
-            {
-                if (_setupStep == 0 && !string.IsNullOrWhiteSpace(Get("game_dir")))
-                    _setupStep = 1;
-                Redraw();
-            }
+            if (_page == "setup") Redraw();
             else if (_page == "settings") Show("settings");
         }
 
@@ -2668,8 +2742,9 @@ namespace GameLauncher
             return b;
         }
 
-        private UIElement PresetSwitcherBar()
+        private UIElement PresetSwitcherBar(bool easy = false)
         {
+            bool recommended = RecommendedApplied();
             bool gameOn = GameApplied(false), gameNative = GameApplied(true);
             bool nativeOn = !gameNative && IsPresetApplied(NoScaling);
             bool fpsOn = IsHighFpsApplied();
@@ -2695,7 +2770,7 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = gameNative ? "Game graphics at 1:1, AA and frame generation off." :
+                Text = recommended ? "Recommended active. FSR Native · FG Off · lighter shadows." : gameNative ? "Game graphics at 1:1, AA and frame generation off." :
                     gameOn ? "Game graphics at 67% scale with frame generation off." :
                     nativeOn ? "Full resolution. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
@@ -2703,15 +2778,16 @@ namespace GameLauncher
                         ? "Tinker in-game active (all in-game F10 graphics & draw settings unlocked as Set in game, FPS cap Off, Compile all)."
                         : (fpsOn
                             ? "High FPS active (FPS cap Off, FSR Quality, Frame Gen 2x, lower RT shadows & draw calls, Compile all)."
-                                : "Custom settings active. Pick a preset or save your current setup below.")),
+                                : "Custom settings active.")),
                 FontSize = 11.5,
-                Foreground = gameOn || gameNative || nativeOn || activeCustom != null || tinkerOn || fpsOn ? Pal.Green : Pal.Muted,
+                Foreground = recommended || gameOn || gameNative || nativeOn || activeCustom != null || tinkerOn || fpsOn ? Pal.Green : Pal.Muted,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
             });
             g.Children.Add(left);
 
             var btns = new WrapPanel { Width = 530, VerticalAlignment = VerticalAlignment.Center };
+            btns.Children.Add(PresetPill("Recommended", recommended, delegate { ApplyRecommended(); }));
             btns.Children.Add(PresetPill("Game Default · Native", gameNative, delegate { ApplyGameProfile(true); }));
             btns.Children.Add(PresetPill("High FPS", fpsOn, delegate { ApplyHighFps(); }));
             btns.Children.Add(PresetPill("Game Default", gameOn, delegate { ApplyGameProfile(false); }));
@@ -2722,6 +2798,24 @@ namespace GameLauncher
             g.Children.Add(btns);
             outer.Children.Add(g);
 
+            outer.Children.Add(new TextBlock {
+                Text = "Pick a preset, then adjust resolution, frame generation and upscaling to taste.\nFor a crisp image, we recommend native display resolution, FG Off and AMD FSR on Native. For more FPS, try Quality or a lower resolution.",
+                TextWrapping = TextWrapping.Wrap, Foreground = Pal.Text, FontSize = 12.5, Margin = new Thickness(0, 6, 6, 0)
+            });
+            outer.Children.Add(new TextBlock {
+                Text = "GTA’s TAA is off. We think the game looks good without it. FSR Native adds its own anti-aliasing. Choose Upscaler Off · 1:1 to skip both.",
+                TextWrapping = TextWrapping.Wrap, Foreground = Pal.Muted, FontSize = 12, Margin = new Thickness(0, 4, 6, 0)
+            });
+            if (!easy) AddPresetSaveControls(outer, customNames, activeCustom);
+            return new Border {
+                CornerRadius = new CornerRadius(12), Background = Pal.Panel,
+                BorderBrush = Pal.Line, BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 8, 4, 10), Margin = new Thickness(0, 0, 0, 8), Child = outer
+            };
+        }
+
+        private void AddPresetSaveControls(StackPanel outer, IList<string> customNames, string activeCustom)
+        {
             // Save-your-own preset bar (stored in presets\<name>.ini)
             var saveRow = new Grid { Margin = new Thickness(0, 10, 0, 0) };
             saveRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2781,16 +2875,6 @@ namespace GameLauncher
                 outer.Children.Add(chips);
             }
 
-            return new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = Pal.Panel,
-                BorderBrush = Pal.Line,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(4, 10, 4, 10),
-                Margin = new Thickness(0, 0, 0, 10),
-                Child = outer
-            };
         }
 
         // ---------------------------------------------------------------- savefile transfer
@@ -3077,238 +3161,89 @@ namespace GameLauncher
             return b;
         }
 
-        private UIElement PresetCard(string title, string summary, string buttonLabel, bool applied, Action onApply, Thickness margin)
-        {
-            var g = new Grid();
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var left = new StackPanel { Margin = new Thickness(0, 0, 18, 0) };
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontFamily = Pal.Semi,
-                FontSize = 14.5,
-                Foreground = Pal.Text
-            });
-            if (applied)
-            {
-                head.Children.Add(new TextBlock
-                {
-                    Text = "Active",
-                    FontFamily = Pal.Semi,
-                    FontSize = 11.5,
-                    Foreground = Pal.Green,
-                    Margin = new Thickness(10, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center
-                });
-            }
-            left.Children.Add(head);
-            left.Children.Add(new TextBlock
-            {
-                Text = summary,
-                FontSize = 12,
-                Foreground = Pal.Muted,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 4, 0, 0)
-            });
-            g.Children.Add(left);
-
-            var btnText = new TextBlock
-            {
-                Text = applied ? "Applied" : buttonLabel,
-                FontFamily = Pal.Semi,
-                FontSize = 13,
-                Foreground = applied ? Pal.Green : Brushes.White,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            var btn = new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Height = 38,
-                MinWidth = 148,
-                Padding = new Thickness(16, 0, 16, 0),
-                Background = applied ? Pal.Input : Pal.Red,
-                BorderBrush = applied ? Pal.Line : Pal.Red,
-                BorderThickness = new Thickness(1),
-                Cursor = applied ? Cursors.Arrow : Cursors.Hand,
-                VerticalAlignment = VerticalAlignment.Center,
-                Child = btnText
-            };
-            if (!applied)
-            {
-                btn.MouseEnter += delegate { btn.Background = Pal.RedHover; btn.BorderBrush = Pal.RedHover; };
-                btn.MouseLeave += delegate { btn.Background = Pal.Red; btn.BorderBrush = Pal.Red; };
-                btn.MouseLeftButtonUp += delegate { onApply(); };
-            }
-            Grid.SetColumn(btn, 1);
-            g.Children.Add(btn);
-
-            return new Border
-            {
-                CornerRadius = new CornerRadius(10),
-                Background = Pal.Panel,
-                BorderBrush = applied ? Pal.Green : Pal.Line,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(18, 14, 18, 14),
-                Margin = margin,
-                Child = g
-            };
-        }
-
-        private UIElement HighFpsCard()
-        {
-            return PresetCard(
-                "High FPS preset",
-                "FPS cap Off \u00B7 FSR Quality \u00B7 Frame Gen 2x (MVFG) \u00B7 Lower RT shadows, reflections & volumetrics \u00B7 Fewer CPU draw calls (small cull 1.35, LOD 0.85, grass 0.75, trees/particles medium, vehicle bias 0.5 / HD 3) \u00B7 Compile all shaders (High threads).",
-                "Use High FPS",
-                IsHighFpsApplied(),
-                delegate { ApplyHighFps(); },
-                new Thickness(14, 10, 10, 0));
-        }
-
-        private UIElement TinkerInGameCard()
-        {
-            return PresetCard(
-                "Tinker in-game preset",
-                "FPS cap Off \u00B7 Leaves every in-game setting (upscaler, quality, frame gen, textures, LOD, grass, trees, vehicles, particles) unlocked as Set in game so you can tweak live in the F10 menu \u00B7 Compile all shaders (High threads).",
-                "Tinker in-game",
-                IsTinkerInGameApplied(),
-                delegate { ApplyTinkerInGame(); },
-                new Thickness(14, 10, 10, 0));
-        }
-
-        private class Step
-        {
-            public string Title;
-            public string Intro;
-            public string[] Keys;
-        }
-
-        private static readonly Step[] Steps =
-        {
-            new Step { Title = "Welcome", Intro = "Choose your game folder and check your resolution. New installations start with Game Default · Native. Choose Next for advanced setup.", Keys = new[] { "game_dir" } },
-            new Step { Title = "Display", Intro = "How the game is shown on your screen.", Keys = new[] { "resolution", "display_mode", "fps", "vsync", "hdr" } },
-            new Step { Title = "Graphics", Intro = "Upscaling and frame generation give the most fps. \"Set in game\" leaves a choice to the in-game menu.", Keys = new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "neural" } },
-            new Step { Title = "Performance", Intro = "Console profile and shader preparation. Compiling all shaders at the start removes shader hitches in play.", Keys = new[] { "console", "pipeline_mode", "preload_threads" } },
-            new Step { Title = "Controls", Intro = "How you play.", Keys = new[] { "controls", "prompts", "direct_mouse", "mouse_sens" } },
-            new Step { Title = "Ready", Intro = "Your settings are saved. Press Play to start.", Keys = new string[0] }
-        };
+        private ScrollViewer _setupScroll;
 
         private UIElement BuildSetup()
         {
             _warnings = null;
             _folderCheck = null;
-            var page = new Grid();
-            
-            page.Children.Add(new Border { Background = new SolidColorBrush(Color.FromArgb(200, 9, 9, 12)) });
-
-            var step = Steps[_setupStep];
-            var card = new Grid
-            {
-                Width = 760,
-                Margin = new Thickness(0, 52, 0, 40),
-                HorizontalAlignment = HorizontalAlignment.Center
-            };
+            _helpTitle = _helpText = null;
+            bool easy = _setupStep == 0;
+            var page = new Grid { Background = new SolidColorBrush(Color.FromArgb(200, 9, 9, 12)) };
+            var card = new Grid { MaxWidth = 1050, Margin = new Thickness(36, 16, 36, 14) };
             card.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             card.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             card.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            var head = new StackPanel { Margin = new Thickness(0, 0, 0, 18) };
-            var progress = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 18) };
-            for (int i = 0; i < Steps.Length; i++)
-                progress.Children.Add(new Border
-                {
-                    CornerRadius = new CornerRadius(10),
-                    Width = 36,
-                    Height = 3,
-                    Margin = new Thickness(0, 0, 6, 0),
-                    Background = i <= _setupStep ? Pal.Red : Pal.Line
-                });
-            head.Children.Add(progress);
-            head.Children.Add(new TextBlock
-            {
-                Text = "Step " + (_setupStep + 1) + " of " + Steps.Length,
-                FontSize = 12.5,
-                Foreground = Pal.Muted
-            });
-            head.Children.Add(Slant(new TextBlock
-            {
-                Text = step.Title,
-                FontFamily = Pal.Heavy,
-                FontSize = 40,
-                Margin = new Thickness(0, 0, 0, 4)
-            }));
-            head.Children.Add(new TextBlock { Text = step.Intro, FontSize = 14, Foreground = Pal.Muted, TextWrapping = TextWrapping.Wrap });
+            var head = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+            var modes = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(modes, Dock.Right);
+            modes.Children.Add(PresetPill("Easy", easy, delegate { ChooseSetup(0); }));
+            modes.Children.Add(PresetPill("Advanced", !easy, delegate { ChooseSetup(1); }));
+            foreach (FrameworkElement mode in modes.Children) mode.Margin = new Thickness(8, 0, 0, 0);
+            head.Children.Add(modes);
+            head.Children.Add(Slant(new TextBlock { Text = "Setup", FontFamily = Pal.Heavy, FontStyle = FontStyles.Italic, FontSize = 29 }));
             card.Children.Add(head);
 
-            var rows = new StackPanel();
-            foreach (string key in step.Keys) rows.Children.Add(SettingRow(Opts.Get(key), true));
-            if (step.Title == "Welcome")
-            {
-                rows.Children.Add(FolderCheck());
+            var rows = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
+            rows.Children.Add(PresetSwitcherBar(easy));
+            if (easy) {
                 rows.Children.Add(SettingRow(Opts.Get("resolution"), true));
-                rows.Children.Add(PresetCard("Game Default · Native", "Reset graphics and render at 1:1. Upscaling, anti-aliasing and frame generation off.", "Use native defaults", GameApplied(true), delegate { ApplyGameProfile(true); }, new Thickness(14, 10, 10, 0)));
-                rows.Children.Add(HighFpsCard());
-                rows.Children.Add(PresetCard("Game Default", "Reset graphics, shadows and textures. Game scaling at 67%. Frame generation off.", "Use defaults", GameApplied(false), delegate { ApplyGameProfile(false); }, new Thickness(14, 10, 10, 0)));
-                rows.Children.Add(TinkerInGameCard());
-                rows.Children.Add(PresetCard("No FG / No upscaling", "Full detail at 100% render resolution. Frame generation disabled.", "Use native", IsPresetApplied(NoScaling), delegate { ApplyNoScaling(); }, new Thickness(14, 10, 10, 0)));
-            }
-            if (step.Title == "Graphics") rows.Children.Add(WarningsBlock());
-            if (step.Title == "Ready")
-            {
-                var sum = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
-                foreach (var pair in Summary()) sum.Children.Add(Chip(pair[0], pair[1]));
-                rows.Children.Add(sum);
-                rows.Children.Add(SavefilesCard());
-            }
-            // Keep keyboard scrolling without drawing a focus rectangle around the entire step.
-            var scroll = new ScrollViewer { Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FocusVisualStyle = null };
-            Grid.SetRow(scroll, 1);
-            card.Children.Add(scroll);
-
-            var buttons = new Grid { Margin = new Thickness(0, 22, 0, 0) };
-            if (_setupStep > 0)
-            {
-                var back = TextButton("Back", delegate { _setupStep--; Redraw(); });
-                back.VerticalAlignment = VerticalAlignment.Center;
-                back.HorizontalAlignment = HorizontalAlignment.Left;
-                buttons.Children.Add(back);
-            }
-            if (_setupStep == 0)
-            {
-                var finish = SolidButton("Finish setup", delegate {
-                    if (!GameFolderOk()) { Message("Choose a valid game folder and check that bin/kestrel.exe is installed."); return; }
-                    Set("setup_done", "1"); Show("play");
-                });
-                finish.HorizontalAlignment = HorizontalAlignment.Left;
-                buttons.Children.Add(finish);
-            }
-            bool last = _setupStep == Steps.Length - 1;
-            var next = SolidButton(last ? "Go to Play" : "Next", delegate
-            {
-                if (last)
-                {
-                    Set("setup_done", "1");
-                    Show("play");
+                foreach (string key in new[] { "frame_generation", "upscaler", "upscaler_mode" })
+                    rows.Children.Add(SettingRow(Opts.Get(key), false));
+                if (!GameFolderOk()) {
+                    rows.Children.Add(SettingRow(Opts.Get("game_dir"), true));
+                    rows.Children.Add(FolderCheck());
                 }
-                else { _setupStep++; Redraw(); }
+            } else {
+                foreach (var t in Tabs) {
+                    rows.Children.Add(GroupHeading(t[1]));
+                    if (t[0] == "dependencies") { BuildDependenciesList(rows); continue; }
+                    foreach (var key in TabKeys(t[0])) {
+                        string heading = GroupBefore(key);
+                        if (heading != null) rows.Children.Add(GroupHeading(heading));
+                        rows.Children.Add(SettingRow(Opts.Get(key), true));
+                    }
+                    if (t[0] == "game") { rows.Children.Add(FolderCheck()); rows.Children.Add(SavefilesCard()); }
+                    if (t[0] == "graphics") rows.Children.Add(WarningsBlock());
+                }
+            }
+            _setupScroll = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, FocusVisualStyle = null };
+            Grid.SetRow(_setupScroll, 1);
+            card.Children.Add(_setupScroll);
+            var foot = new DockPanel { Margin = new Thickness(0, 10, 0, 0) };
+            var finish = SolidButton("Finish setup", delegate {
+                if (!GameFolderOk()) {
+                    if (easy) _setupScroll.ScrollToEnd(); else _setupScroll.ScrollToHome();
+                    Message("Choose a valid game folder and check that bin/kestrel.exe is installed.");
+                    return;
+                }
+                Set("setup_done", "1");
+                Show("play");
             });
-            next.HorizontalAlignment = HorizontalAlignment.Right;
-            buttons.Children.Add(next);
-            Grid.SetRow(buttons, 2);
-            card.Children.Add(buttons);
-
+            DockPanel.SetDock(finish, Dock.Right);
+            foot.Children.Add(finish);
+            foot.Children.Add(new TextBlock { Text = easy ? "Changes save automatically. Open Advanced for all settings." : "All settings save automatically. Switch to Easy for the essentials.",
+                Foreground = Pal.Muted, VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5 });
+            Grid.SetRow(foot, 2);
+            card.Children.Add(foot);
             page.Children.Add(card);
             return page;
         }
 
+        private void ChooseSetup(int mode)
+        {
+            if (_setupStep == mode) return;
+            _setupStep = mode;
+            _setupScroll = null;
+            Redraw();
+        }
+
         private void Redraw()
         {
+            double offset = _setupScroll == null ? 0 : _setupScroll.VerticalOffset;
             _content.Children.Clear();
             _content.Children.Add(BuildSetup());
+            _setupScroll.ScrollToVerticalOffset(offset);
         }
 
         private Border SolidButton(string label, MouseButtonEventHandler click)

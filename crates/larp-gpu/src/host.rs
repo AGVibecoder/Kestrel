@@ -13686,6 +13686,7 @@ impl Meter {
                 // card's own time per frame is its busy share of the frame.
                 gpu_busy_ms = busy * ms / 100.0,
             );
+            crate::pipeline::report_runtime_pipelines();
             crate::cardzones::report();
             // Atlas Package v2.2 (GPL-3.0-or-later), Loom C52-C63 counters.
             crate::draw::loom_report(frames);

@@ -535,6 +535,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let create = |blob: Option<&[u8]>| super::audit::measure(name, kind, blob.is_some(), || create(blob));
     let cached = read(name);
     if WARMING.get().0 && matches!(cached, Found::Blob(_)) {
         WARMING.set((true, true));

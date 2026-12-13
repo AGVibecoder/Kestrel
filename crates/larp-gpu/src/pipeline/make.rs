@@ -151,7 +151,7 @@ fn keep_all() -> bool {
         if on {
             tracing::info!(
                 "pipelines: every listed pipeline is created at the menu and kept in memory \
-                 (LARP_PIPELINE_KEEP_ALL): none made in play from its blob"
+                 (LARP_PIPELINE_KEEP_ALL): all known recipes retained"
             );
         }
         on
@@ -472,6 +472,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         used(p, frame);
     }
     if p.made.get().is_none() {
+        let late = PHASES_READY.load(Ordering::Acquire).then(Instant::now);
         start(p, REQUESTED);
         if !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
@@ -484,6 +485,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
                 wait_lasting(p, frame);
             }
+        }
+        if let Some(started) = late {
+            tracing::info!(pipeline = %p.key, frame, wait_us = started.elapsed().as_micros() as u64,
+                "kestrel pipeline wait");
         }
     }
     p.made.get()?.as_ref()
@@ -1045,7 +1050,13 @@ fn unused_left_out(p: &Pending) -> bool {
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
-pub(crate) fn created(p: Pending) -> Arc<Pending> {
+fn queue_variant(base: &Arc<Pending>, recipe: super::created::Listed) {
+    let extra = shared(Pending::new(base.shaders.clone(), recipe.graphics()));
+    queue(&extra);
+    queue(&shared(Pending::quad_of(&extra)));
+}
+
+pub(crate) fn created(p: Pending, record: &super::created::Record) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
@@ -1057,6 +1068,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !PHASES_READY.load(Ordering::Acquire)
     {
         queue(&shared(Pending::quad_of(&p)));
+        if let Some(extra) = super::created::variants::from_record(p.key(), record) {
+            queue_variant(&p, extra);
+        }
     }
     p
 }
@@ -1107,6 +1121,9 @@ fn listed() {
             queue(&p);
             queued += 1;
             if p.graphics.is_some() {
+                if every_variant && let Some(extra) = super::created::variants::from_list(p.key(), listed) {
+                    queue_variant(&p, extra);
+                }
                 if with_variant.contains(p.key()) {
                     queue(&shared(Pending::quad_of(&p)));
                     variants += 1;
@@ -1197,6 +1214,15 @@ pub fn wait_until_all_made() {
     {
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Count successful resident PSOs only, never queued or excluded ones.
+    let variants = {
+        let map = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let resident = |k: &str| map.as_ref().and_then(|m| m.get(k))
+            .is_some_and(|p| matches!(p.made.get(), Some(Some(_))));
+        super::created::variants::targets()
+            .filter(|k| resident(k) && resident(&quad_key(k))).count() as u32
+    };
+    super::audit::begin(keep_all(), variants);
     PHASES_READY.store(true, Ordering::Release);
     BUILDING_PHASES.store(false, Ordering::Release);
     AT_PHASES.store(false, Ordering::Relaxed);

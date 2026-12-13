@@ -1,7 +1,7 @@
-param([string]$Capture)
+param([string]$Capture,[string]$PreviewProfile,[string]$Launcher="$PSScriptRoot/../launcher/out/Kestrel Launcher.exe")
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationFramework
-$asm=[Reflection.Assembly]::LoadFrom((Resolve-Path "$PSScriptRoot/../launcher/out/Kestrel Launcher.exe").Path)
+$asm=[Reflection.Assembly]::LoadFrom((Resolve-Path $Launcher).Path)
 $type=$asm.GetType('GameLauncher.LauncherWindow',$true)
 $flags=[Reflection.BindingFlags]'Instance,NonPublic,DeclaredOnly'
 $w=$type.GetConstructor($flags,$null,[type[]]@([bool]),$null).Invoke(@($true))
@@ -21,7 +21,7 @@ function Measure-Layout($width,$height){
 (Read-Control '_splash').Visibility='Collapsed'
 $settings=Read-Control '_s'
 $settings['game_dir']='Z:\'+('Long folder name\'*13)
-$steps=$type.GetField('Steps',[Reflection.BindingFlags]'Static,NonPublic').GetValue($null).Length
+$steps=2
 foreach($show in $true,$false){
  (Read-Control '_radio').Parent.Visibility=if($show){'Visible'}else{'Collapsed'}
  $type.GetMethod('FitShell',$flags).Invoke($w,@($show))
@@ -36,7 +36,41 @@ foreach($show in $true,$false){
   $type.GetField('_setupStep',$flags).SetValue($w,$i)
   $type.GetMethod('Redraw',$flags).Invoke($w,@())
   Measure-Layout (944+$side) 576
+  $scroll=Read-Control '_setupScroll'
+  if(!$scroll -or $scroll.ViewportHeight -lt 200 -or $scroll.ScrollableWidth -gt 0){throw 'Setup clipped'}
+  if($Capture -and !$show) {
+    if($PreviewProfile){
+      $settings['game_dir']=(Get-Content (Join-Path $PreviewProfile 'game-dir.txt') -First 1)
+      $type.GetField('_appDir',$flags).SetValue($w,$PreviewProfile)
+      $type.GetField('_appExe',$flags).SetValue($w,(Join-Path $PreviewProfile 'bin/kestrel.exe'))
+      $type.GetField('_settingsIni',$flags).SetValue($w,(Join-Path $PreviewProfile 'launcher-settings.ini'))
+      $type.GetMethod('LoadSettings',$flags).Invoke($w,@())
+      $type.GetMethod('Redraw',$flags).Invoke($w,@())
+    }
+    $width=1180;$height=720
+    Measure-Layout $width $height
+    $bitmap=[Windows.Media.Imaging.RenderTargetBitmap]::new($width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($w.Content)
+    $png=[Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $png.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream=[IO.File]::Create((Join-Path $Capture "setup-$i.png"))
+    try{$png.Save($stream)}finally{$stream.Dispose()}
+  }
  }
+ $type.GetMethod('ChooseSetup',$flags).Invoke($w,@(0))
+ $settings['upscaler']='fsr'
+ $settings['upscaler_mode']='native'
+ $original=$settings['resolution']
+ foreach($res in '3840x2160','5120x2160'){
+  $settings['resolution']=$res
+  $prior=Read-Control '_setupScroll'
+  $type.GetMethod('OnChanged',$flags).Invoke($w,@('resolution'))
+  Measure-Layout (944+$side) 576
+  if ($prior -eq (Read-Control '_setupScroll')){throw 'Resolution change did not refresh the setup'}
+  $labels=(Read-Control '_setupScroll').Content.Children | ForEach-Object {[Windows.Markup.XamlWriter]::Save($_)}
+  if(($labels -join '') -notmatch [regex]::Escape("Native ($res)")){throw "Stale render dimensions for $res"}
+ }
+ $settings['resolution']=$original
  Render-Page 'play'
  foreach($status in 'Game closed (code -1073741819)','Launch failed (-1)','Game closed (code 0)'){
   $failed=!$status.EndsWith('(code 0)')
@@ -60,4 +94,4 @@ foreach($show in $true,$false){
   }
  }
 }
-"7 settings tabs, $steps setup steps and 3 exit states passed with and without player"
+"7 settings tabs, $steps setup modes and 3 exit states passed with and without player"

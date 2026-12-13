@@ -534,6 +534,7 @@ fn read_quads(dir: &Path) -> HashSet<String> {
 }
 
 /// One creation read back from the file.
+#[derive(Clone)]
 pub(crate) struct Listed {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
@@ -681,6 +682,8 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 #[path = "created/tests.rs"]
 mod registration_tests;
+
+pub(super) mod variants;
 
 #[cfg(test)]
 #[path = "created/retry_tests.rs"]

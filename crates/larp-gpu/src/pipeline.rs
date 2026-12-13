@@ -780,7 +780,7 @@ fn hand_out(
             record.shader(s);
         }
         created::note(host.key(), &record, &shaders);
-        make::created(host)
+        make::created(host, &record)
     };
     let quad = OnceLock::new();
     let pipeline = Box::new(Pipeline {
@@ -954,6 +954,8 @@ pub(crate) mod host;
 #[cfg(test)]
 mod keydump;
 mod make;
+mod audit;
+pub(crate) fn report_runtime_pipelines() { audit::report("sample"); }
 
 /// Where the player is, and whether in a vehicle, for the chunk loader
 /// (`chunks::PositionSource`).
@@ -1026,6 +1028,7 @@ pub(crate) fn prepare_host() {
 pub fn save_pipeline_cache() {
     blobs::end();
     blobs::save_created();
+    audit::report("end");
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
