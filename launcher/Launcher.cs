@@ -503,7 +503,8 @@ namespace GameLauncher
         private bool _updateChecking;
         private bool _updateDownloading;
 
-        public LauncherWindow()
+        public LauncherWindow() : this(false) { }
+        internal LauncherWindow(bool preview)
         {
             _appDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
             _binDir = System.IO.Path.Combine(_appDir, "bin");
@@ -518,7 +519,7 @@ namespace GameLauncher
             Title = Brand.Name + "   /   " + ("Kestrel " + Brand.Version);
             Width = 1180;
             Height = 720;
-            ResizeMode = ResizeMode.CanMinimize;
+            ResizeMode = ResizeMode.CanResize;
             WindowStyle = WindowStyle.None;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             Background = Pal.Bg;
@@ -530,7 +531,7 @@ namespace GameLauncher
             WindowChrome.SetWindowChrome(this, new WindowChrome
             {
                 CaptionHeight = 40,
-                ResizeBorderThickness = new Thickness(0),
+                ResizeBorderThickness = new Thickness(6),
                 GlassFrameThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(14),
                 UseAeroCaptionButtons = false
@@ -550,13 +551,22 @@ namespace GameLauncher
                 string res = screen.Width + "x" + screen.Height;
                 if (Opts.ByKey["resolution"].Choices.Any(c => c.Value == res)) _s["resolution"] = res;
             }
+            if (preview) {
+                foreach (var pair in InitialSettings) _s[pair[0]] = pair[1];
+                _s["setup_done"] = "1";
+                Content = BuildShell();
+                return;
+            }
             LoadSettings();
             LoadGraphicsDefaults();
             if (PerformanceRules.Resolve(_s, null)) SaveSettings();
             Content = BuildShell();
             Show(Get("setup_done") == "1" ? "play" : "setup");
 
-            SourceInitialized += delegate { DarkFrame(); };
+            SourceInitialized += delegate { DarkFrame(); UpdateLimits(); };
+            LocationChanged += delegate { UpdateLimits(); };
+            StateChanged += delegate { UpdateLimits(); };
+            SizeChanged += delegate { UpdateLimits(); };
             Closing += (sender, e) => { if (_importing) {e.Cancel=true; Message("Wait for the import to finish.");} else SaveSettings(); };
 
             CleanupPendingUpdateDir();
@@ -784,6 +794,9 @@ namespace GameLauncher
             };
             Panel.SetZIndex(row, 50);
             row.Children.Add(CaptionButton("M 0,5 L 10,5", false, delegate { WindowState = WindowState.Minimized; }));
+            row.Children.Add(CaptionButton("M 0,0 L 10,0 10,10 0,10 Z", false, delegate {
+                WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            }));
             row.Children.Add(CaptionButton("M 0,0 L 10,10 M 10,0 L 0,10", true, delegate { Close(); }));
             return row;
         }
@@ -3567,7 +3580,7 @@ namespace GameLauncher
                             SaveSettings();
                             if (_page == "settings") Show("settings");
                         }
-                        if(_restoreAfterPlay){_restoreAfterPlay=false;WindowState=WindowState.Normal;}
+                        if(_restoreAfterPlay){_restoreAfterPlay=false;WindowState=_restoreMaximized?WindowState.Maximized:WindowState.Normal;}
                         UpdatePlayback();
                         bool wasBuilding = _buildingCache;
                         _buildingCache = false;

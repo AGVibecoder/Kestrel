@@ -13,7 +13,7 @@ using System.Windows.Threading;
 namespace GameLauncher {
  public partial class LauncherWindow {
     StartupArt _loading;
-    bool _restoreAfterPlay;
+    bool _restoreAfterPlay, _restoreMaximized;
     static bool Wide(string resolution){
         var m=Regex.Match(resolution??"",@"^(\d{3,5})\s*[x×]\s*(\d{3,5})$",RegexOptions.IgnoreCase);
         if(m.Success)return int.Parse(m.Groups[1].Value)*9>int.Parse(m.Groups[2].Value)*16;
@@ -56,7 +56,8 @@ namespace GameLauncher {
         var side=(DockPanel)_radio.Parent;
         var main=((DockPanel)side.Parent).Children.OfType<Viewbox>().Single();
         var buttons=shell.Children[1];
-        var bounds=new Rect(Left,Top,Width,Height);
+        bool maximized=WindowState==WindowState.Maximized;
+        var bounds=maximized?RestoreBounds:new Rect(Left,Top,Width,Height);
         var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
         try {
             var art=new StartupArt(wideOutput,proc.Id);
@@ -78,9 +79,10 @@ namespace GameLauncher {
                 controls.Child=null;
                 if(_musicControls.Parent==null)home.Children.Insert(0,_musicControls);
                 _loading=null;
+                ArrangeShell();
                 Topmost=false;
                 if(_running!=null&&!proc.HasExited){
-                    _restoreAfterPlay=true;
+                    _restoreAfterPlay=true;_restoreMaximized=maximized;
                     WindowState=WindowState.Minimized;
                 }
                 shell.Children.Remove(art);
@@ -89,8 +91,14 @@ namespace GameLauncher {
                 side.VerticalAlignment=VerticalAlignment.Stretch;
                 side.Margin=new Thickness(0);
                 Left=bounds.Left;Top=bounds.Top;Width=bounds.Width;Height=bounds.Height;
+                if(maximized && WindowState!=WindowState.Minimized)WindowState=WindowState.Maximized;
+                UpdateLimits();
                 UpdatePlayback();
             };
+            MinWidth=MinHeight=0;
+            _viewport.ScrollToHome();
+            ArrangeShell();
+            if(maximized)WindowState=WindowState.Normal;
             home.Children.Remove(_musicControls);
             controls.Child=_musicControls;
             art.Children.Add(strip);
