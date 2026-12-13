@@ -843,16 +843,6 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
     })
 }
 
-pub(crate) fn set_vehicle_auto_center(on: bool) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        s.vehicle_auto_center = on;
-        let val = if on { "1" } else { "0" };
-        s.entries
-            .insert("vehicle_auto_center".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
-    })
-}
-
 pub(crate) fn format_binding(control_key: &str) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
@@ -930,28 +920,42 @@ fn default_controls_ini_text() -> String {
     text
 }
 
+// F1 reset owns only live keys. Keep launcher-only choices and custom INI entries.
+fn reset_live_controls(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    for (key, value) in [("enabled", "1"), ("sensitivity", "1.00"), ("invert_y", "0"), ("wheel_invert", "0")] {
+        text = upsert_ini_key(&text, key, &[], value);
+    }
+    for m in CONTROLS {
+        text = upsert_ini_key(&text, m.key, m.aliases, m.default_text);
+    }
+    text
+}
+
+#[test]
+fn reset_preserves_launcher_and_unknown_keys() {
+    let updated = reset_live_controls("keyboard_driving = 1\nvehicle_auto_center = 0\ncustom = keep\ninvert_y = 1\n");
+    let values = parse_ini_text(&updated);
+    assert_eq!(values["keyboard_driving"], "1");
+    assert_eq!(values["vehicle_auto_center"], "0");
+    assert_eq!(values["custom"], "keep");
+    assert_eq!(values["invert_y"], "0");
+}
+
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
-        s.raw_text = text;
+        s.raw_text = reset_live_controls(&s.raw_text);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = true;
         s.enabled = controls_mode() != ControlsMode::Pad;
     })
 }
 
 pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
-            text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
-        }
+        let mut text = reset_live_controls(&s.raw_text);
         text = upsert_ini_key(&text, "crouch", &["ls"], "Shift");
         text = upsert_ini_key(&text, "sprint", &["a"], "Ctrl");
         s.raw_text = text;
@@ -959,7 +963,6 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
         s.sens = 1.0;
         s.invert_y = false;
         s.wheel_invert = false;
-        s.vehicle_auto_center = true;
         s.enabled = controls_mode() != ControlsMode::Pad;
     })
 }

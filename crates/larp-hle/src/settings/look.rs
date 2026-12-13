@@ -211,6 +211,15 @@ fn tabs(s: &State) -> Vec<Tab> {
         tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
     }
     for t in &mut tabs {
+        // Filter before navigation and reset build their lists. The launcher
+        // owns all restart-only options and renderer-changing presets.
+        for section in &mut t.sections {
+            section.items.retain(|item| match item {
+                Item::Opt(i) => menu::live_option(s, *i),
+                Item::Style | Item::See | Item::Text => true,
+                _ => false,
+            });
+        }
         t.sections.retain(|s| !s.items.is_empty());
     }
     tabs.retain(|t| !t.sections.is_empty());
@@ -1823,5 +1832,40 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::settings::{Opt, file};
+    #[test]
+    fn only_immediate_unlocked_controls_can_reach_reset_or_edit() {
+        let mut s = State {
+            path: Default::default(), file: file::File::parse(""), menu: Default::default(),
+            manager: None, live: true, applied: true,
+            opts: larp_game::settings::SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+        };
+        let cap = s.opts.iter().position(|o| o.def.key == "frame_rate").unwrap();
+        let visible = |s: &State| tabs(s).iter().flat_map(rows).collect::<Vec<_>>();
+        let shown = visible(&s);
+        assert!(shown.contains(&Item::Opt(cap)));
+        for item in shown {
+            match item {
+                Item::Opt(i) => assert!(menu::live_option(&s, i)),
+                Item::Style | Item::See | Item::Text => (),
+                _ => panic!("unsafe row {item:?}"),
+            }
+        }
+        s.opts[cap].env = Some(("60".into(), 60.0));
+        assert!(!visible(&s).contains(&Item::Opt(cap)));
+        menu::change(&mut s, cap, Some(0));
+        assert!(s.opts[cap].wanted.is_none() && s.opts[cap].queued.is_none());
+        s.opts[cap].env = None;
+        s.live = false;
+        assert!(!visible(&s).contains(&Item::Opt(cap)));
+        assert!(visible(&s).contains(&Item::Style));
     }
 }
