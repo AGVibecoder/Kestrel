@@ -106,11 +106,11 @@ namespace GameLauncher
 
             // Display
             Add("resolution", "Resolution", Kind.Choice, "Title Default",
-                "The size the game renders and shows. Ultrawide resolutions automatically expand the field of view. 5120x2160 and 5120x1440 are heavier than 4K.",
+                "The size the game renders and shows. Ultrawide resolutions automatically expand the field of view. 5120x2160 renders more pixels than 4K.",
                 C("Game default", "Title Default"), C("1280 x 720", "1280x720"), C("1664 x 936", "1664x936"),
                 C("1920 x 1080", "1920x1080"), C("1920 x 1200", "1920x1200"), C("2560 x 1080", "2560x1080"),
                 C("2560 x 1440", "2560x1440"), C("2560 x 1600", "2560x1600"), C("3440 x 1440", "3440x1440"),
-                C("3840 x 1600", "3840x1600"), C("3840 x 2160", "3840x2160"), C("5120 x 1440", "5120x1440"),
+                C("3840 x 1200", "3840x1200"), C("3840 x 1600", "3840x1600"), C("3840 x 2160", "3840x2160"), C("5120 x 1440", "5120x1440"),
                 C("5120 x 2160", "5120x2160"));
             Add("display_mode", "Display mode", Kind.Choice, "borderless",
                 "Borderless is a window the size of the screen: quick to alt-tab out of.",

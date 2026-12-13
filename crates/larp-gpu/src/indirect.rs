@@ -842,12 +842,13 @@ mod smart_split_tests {
         assert_eq!(split_parts_for(OverKind::Tile8x8, 2560, 1440), 1);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2560, 1440), 2);
         // Full screens previously truncated to a single 65,535-group dispatch.
-        for (w, h, parts) in [(3440, 1440, 3), (5120, 1440, 4), (5120, 2160, 6)] {
+        for (w, h, parts) in [(3440, 1440, 3), (3840, 1200, 3), (5120, 1440, 4), (5120, 2160, 6)] {
             assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, w, h), parts);
         }
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 2160), 3);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 3840, 2160), 2);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 3840, 1200), 2);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
         // Never more parts than the clamp writes.
         for (w, h) in [(7680, 4320), (u32::MAX, u32::MAX)] {

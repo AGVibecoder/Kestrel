@@ -90,8 +90,14 @@ $null=$resolve.Invoke($null,@($d.psobject.BaseObject,$null))
 if ($d['hudless_fg'] -ne '0') {throw 'Disabled frame generation retained the HUD pass'}
 $window=$asm.GetType('GameLauncher.LauncherWindow',$true)
 $wide=$window.GetMethod('Wide',[Reflection.BindingFlags]'Static,NonPublic')
-foreach($size in '3440x1440','2560x1440','5120x1440','3840x2160','2560x1080','1920x1200','5120x2160','1920x1080'){
- $expected=$size -in '3440x1440','5120x1440','2560x1080','5120x2160'
+$configure=$window.GetMethod('ConfigureAspect',[Reflection.BindingFlags]'Instance,NonPublic')
+$uninitialized=[Runtime.Serialization.FormatterServices]::GetUninitializedObject($window)
+$launch=New-Object System.Collections.Specialized.StringDictionary
+foreach($size in '3440x1440','3840x1200','2560x1440','5120x1440','3840x2160','2560x1080','1920x1200','5120x2160','1920x1080'){
+ $expected=$size -in '3440x1440','3840x1200','5120x1440','2560x1080','5120x2160'
+ $launch['LARP_RESOLUTION']=$size
+ $art=$configure.Invoke($uninitialized,@($launch.psobject.BaseObject,$size))
+ if($art -ne $expected -or $launch['LARP_HOR_PLUS'] -ne [string][int]$expected){throw "Stale Hor+ or artwork for $size"}
  if($wide.Invoke($null,@($size)) -ne $expected){throw "Wrong aspect for $size"}
 }
 Write-Output 'HUD and automatic aspect checks passed'
