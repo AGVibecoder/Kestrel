@@ -18,12 +18,39 @@ namespace GameLauncher {
     bool _muted;
     bool RadioAllowed {get{return IsLoaded && WindowState!=WindowState.Minimized && (_running==null || _loading!=null) && _otherProcess==null;}}
 
+    bool _showSide, _sizing;
+    internal static Size MinimumShell(Size area,bool show){
+        // Keep the 1180 x 720 design at 80% or larger where possible.
+        return new Size(Math.Min(area.Width,944+(show?384:0)),Math.Min(area.Height,576));
+    }
+    Rect CurrentArea(){
+        var source=PresentationSource.FromVisual(this);
+        if(source==null || source.CompositionTarget==null)return SystemParameters.WorkArea;
+        var screen=System.Windows.Forms.Screen.FromHandle(new System.Windows.Interop.WindowInteropHelper(this).Handle).WorkingArea;
+        return Rect.Transform(new Rect(screen.X,screen.Y,screen.Width,screen.Height),source.CompositionTarget.TransformFromDevice);
+    }
+    void UpdateLimits(){
+        if(_loading!=null || _sizing || WindowState==WindowState.Minimized)return;
+        _sizing=true;
+        try {
+            var area=CurrentArea();
+            var min=MinimumShell(area.Size,_showSide);
+            MinWidth=min.Width;MinHeight=min.Height;
+            if(WindowState==WindowState.Normal){
+                if(Width>area.Width)Width=area.Width;
+                if(Height>area.Height)Height=area.Height;
+            }
+        }finally{_sizing=false;}
+    }
     void FitShell(bool show){
-        if(_loading!=null)return;
-        var area=SystemParameters.WorkArea;
-        double side=show?384:0;
-        double scale=Math.Min(1,Math.Min((area.Width-side)/1180,area.Height/720));
-        Width=1180*scale+side;Height=Math.Max(Math.Min(504,area.Height),720*scale);
+        if(_loading!=null || WindowState==WindowState.Minimized || show==_showSide)return;
+        var area=CurrentArea();
+        var width=Width+(show?384:-384);
+        _showSide=show;
+        ArrangeShell();
+        UpdateLimits();
+        if(WindowState!=WindowState.Normal)return;
+        Width=Math.Max(MinWidth,Math.Min(width,area.Width));
         if(IsLoaded && !Double.IsNaN(Left))Left=Math.Max(area.Left,Math.Min(Left,area.Right-Width));
     }
     void AttachRadio(DockPanel dock){
@@ -61,7 +88,10 @@ namespace GameLauncher {
             var old=_web;_web=null;
             _radio.Children.Remove(old);old.Dispose();
         }
-        ((DockPanel)_radio.Parent).Visibility=Visibility.Collapsed;FitShell(false);
+        if(!_resumeMusic){
+            ((DockPanel)_radio.Parent).Visibility=Visibility.Collapsed;
+            FitShell(false);
+        }
         if(_online){_playing=false;_pause.Text="▶";_song.Text="♫   "+Tracks[_index];}
     }
     void RadioError(string message){
