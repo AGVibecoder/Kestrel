@@ -101,7 +101,17 @@ namespace GameLauncher {
     UIElement BuildPlay(){
         var body=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(22,0,0,0),HorizontalAlignment=HorizontalAlignment.Left};
         _status=BuildText("",14,Pal.Green);_status.FontFamily=Pal.Semi;
-        body.Children.Add(_status);
+        var statusRow=BuildRow(body);
+        _status.MaxWidth=550;
+        _status.TextWrapping=TextWrapping.NoWrap;
+        _status.TextTrimming=TextTrimming.CharacterEllipsis;
+        _status.VerticalAlignment=VerticalAlignment.Center;
+        statusRow.Children.Add(_status);
+        _reportButton=new Button{Content="Report issue on GitHub",Height=34,MinWidth=194,
+            Margin=new Thickness(18,0,0,0),Padding=new Thickness(12,0,12,0),Cursor=Cursors.Hand};
+        _reportButton.Click+=delegate{ShowIssueReport();};
+        PaintReport(_reportButton,_launchFailed);
+        statusRow.Children.Add(_reportButton);
         var title=new Image{Source=Scene("title.png"),Width=240,Height=184,Stretch=Stretch.Fill,HorizontalAlignment=HorizontalAlignment.Left};
         var silhouette=Geometry.Parse("M13,17 L73,17 83,40 99,40 109,17 227,17 227,179 167,179 167,146 105,146 91,179 Z");
         title.Clip=silhouette;
@@ -125,7 +135,7 @@ namespace GameLauncher {
         credits.Margin=new Thickness(0,12,0,0);body.Children.Add(credits);
         _logTail=BuildText(_logTailText,12,Pal.Muted);_logTail.MaxWidth=680;_logTail.Height=20;body.Children.Add(_logTail);
         ShowStatus(_statusText=="Ready"?"●    READY TO PLAY":_statusText,_statusBrush);
-        if(!GameFolderOk())ShowStatus("Check the game folder and runtime in Setup",Pal.Amber);
+        if(!_launchFailed&&!GameFolderOk())ShowStatus("Check the game folder and runtime in Setup",Pal.Amber);
         RefreshPlayButton();return body;
     }
     readonly MediaPlayer _music=new MediaPlayer();
