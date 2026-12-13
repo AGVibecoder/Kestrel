@@ -20,6 +20,7 @@
 
 mod cpuprofile;
 mod memstat;
+mod stream;
 mod stallprobe;
 
 pub(crate) use stallprobe::{Sampler, set as set_sampler};
@@ -86,6 +87,7 @@ struct Summary {
 }
 
 struct State {
+    stream: stream::Monitor,
     tx: Sender<Msg>,
     started: Instant,
     /// The present before, the draws and submission microseconds counted
@@ -197,7 +199,9 @@ pub(crate) fn second(x: &Second) {
     let [made, loaded, making, waiting] = crate::pipeline::host_counts();
     let gb = |b: u64| b as f64 / f64::from(1u32 << 30);
     let mut pools = String::new();
-    for (pool, bytes) in crate::hostmem::now().largest(crate::hostmem::Place::Card).into_iter().take(6) {
+    let card = crate::hostmem::now().largest(crate::hostmem::Place::Card);
+    let stream = s.stream.row(x.fps, &card);
+    for (pool, bytes) in card.into_iter().take(6) {
         let _ = write!(pools, " {}={:.2}G", pool.name(), gb(bytes));
     }
     let t = s.started.elapsed().as_secs_f64();
@@ -205,7 +209,7 @@ pub(crate) fn second(x: &Second) {
         "t={t:07.1}s | fps={:5.1} ms={:5.1} p50={p50:.1} p99={p99:.1} worst={worst:.1} hitches={} | prep={:.1}ms \
          (copies {:.1}ms {:.1}MB) gpu-wait={:.1}ms back={:.1}ms/{:.1}MB gpu-busy={:.0}% | draws={:.0} most={} \
          dropped={:.0} indirect={:.0} | vram={:.2}/{:.2}G shared={:.2}G pools:{pools} | ram(private in RAM)={:.2}G | \
-         pipelines={} making={making} queued={} fg=+{}\n",
+         pipelines={} making={making} queued={} fg=+{} | {stream}\n",
         x.fps,
         x.ms,
         s.hitches,
@@ -383,6 +387,7 @@ fn start(drawn: u64, submission_us: [u64; 2]) -> Option<State> {
     }
     tracing::info!(path = %path.display(), every_frame = mode() == 2, "diagnostic log: writing one row a second");
     Some(State {
+        stream: stream::Monitor::default(),
         tx,
         started,
         last: None,
@@ -404,6 +409,7 @@ const LEGEND: &str = "--- LEGEND ---\n\
        gpu-wait = ms per frame it stood waiting for the card; back = shader writes copied back to title memory;\n\
        gpu-busy = share of the second the card had work of ours queued (low with high ms: CPU/title bound)\n\
        draws = draws per frame, most = the most one frame drew; dropped = draws without a host pipeline;\n\
+       stream pool = title allocator used/budget, streamed = tracked GPU textures, delta = change since previous row (MiB)\n\
        vram = card memory used/budget; shared = PC memory the card uses; pools = this layer's largest card pools;\n\
        ram = the process's private memory in RAM; pipelines = host pipelines made and loaded; fg = generated frames\n\
   HITCH/f line: the frame's time, the running average, draws, prep and gpu-wait of that frame alone\n\
@@ -553,4 +559,20 @@ fn writer(rx: Receiver<Msg>, mut out: BufWriter<File>, stamp: String, root: Opti
     }
     let _ = out.flush();
     RUNNING.store(false, Relaxed);
+}
+
+#[cfg(test)]
+mod disabled_tests {
+    #[test]
+    fn disabled_second_does_not_touch_diagnostic_state() {
+        if super::mode() != 0 { return; }
+        assert!(super::STATE.lock().unwrap().is_none());
+        let row = super::Second {
+            fps: 30., ms: 33., prep_ms: 2., copy_ms: 1., copy_mb: 5.,
+            gpu_wait_ms: 0., back_ms: 0., back_mb: 0., busy_percent: 99.,
+            draws: 6000., dropped: 0., indirect: 0.,
+        };
+        super::second(&row);
+        assert!(super::STATE.lock().unwrap().is_none());
+    }
 }

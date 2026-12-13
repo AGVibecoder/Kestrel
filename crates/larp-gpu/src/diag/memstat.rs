@@ -164,7 +164,7 @@ pub(super) fn line() -> String {
     };
     let num = |x: Option<f64>, f: &dyn Fn(f64) -> String| x.map_or_else(|| "?".to_owned(), f);
     format!(
-        "mem: free={} ws={:.1}G private={:.1}G commit(sys)={}/{} faults={:.0}/s | from-pagefile={} ({} reads/s) \
+        "mem: free={} working-set={:.1}G process-private-commit={:.1}G system-commit={}/{} faults={:.0}/s | from-pagefile={} ({} reads/s) \
          to-pagefile={} waiting-to-write={} standby={} pagefile-used={} | disk: read={} lat={} queue={} idle={} | \
          game-file-reads={:.1}MB/s ({:.0}/s) | cpu={:.0}% of {} threads",
         num(v(0), &|x| format!("{x:.0}MB")),
