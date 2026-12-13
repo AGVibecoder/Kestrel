@@ -102,7 +102,7 @@ impl Staging {
                 .arenas
                 .iter()
                 .enumerate()
-                .position(|(i, a)| Some(i) != current && a.waiting == 0 && a.sent_in <= finished);
+                .position(|(i, a)| reusable(i, current, a.waiting == 0, a.sent_in, finished));
             let Some(i) = free else {
                 return Err(want(false));
             };
@@ -142,6 +142,15 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        // Another producer may have filled the same shortage while the
+        // lock was released. Recheck before retaining a duplicate arena.
+        // Leave the unused allocation with the caller for reuse or drop
+        // outside this lock. Dedicated pieces keep their original path.
+        if made.as_ref().is_some_and(|m| !m.own)
+            && let Ok(piece) = self.cut(len)
+        {
+            return Ok(piece);
+        }
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
@@ -257,4 +266,101 @@ pub(crate) struct Made {
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+fn reusable(i: usize, current: Option<usize>, idle: bool, sent: u64, finished: u64) -> bool {
+    Some(i) != current && idle && sent <= finished
+}
+
+#[cfg(test)]
+mod allocation_trials {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn held_until_every_piece_and_fence_is_done() {
+        assert!(!reusable(0, Some(0), true, 5, 6));
+        assert!(!reusable(0, Some(1), false, 5, 6));
+        assert!(!reusable(0, Some(1), true, 6, 5));
+        assert!(reusable(0, Some(1), true, 6, 6));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn competing_producers_reuse_the_first_arena() {
+        let mut staging = Staging::new("test", |_, _| {});
+        let mut first = staging.cut(32).err().unwrap().make();
+        let mut second = staging.cut(32).err().unwrap().make();
+        assert!(first.is_some() && second.is_some());
+        let a = staging.cut_from(32, &mut first).ok().unwrap();
+        let b = staging.cut_from(32, &mut second).ok().unwrap();
+        assert_eq!(a.arena, b.arena);
+        assert!(b.offset >= a.offset + 32);
+        assert_eq!(staging.arenas.len(), 1);
+        assert!(first.is_none() && second.is_some());
+        staging.taken(a.arena, 7);
+        staging.taken(b.arena, 5);
+        assert_eq!(staging.arenas[0].sent_in, 7);
+        assert_eq!(staging.arenas[0].waiting, 0);
+        staging.arenas[0].used = arena_bytes();
+        let c = staging.cut_from(32, &mut second).ok().unwrap();
+        assert_ne!(a.arena, c.arena);
+        assert!(second.is_none());
+    }
+
+    // Local experiment only. No title data and no submissions.
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn allocation_latency() {
+        use crate::hostmem::Pool;
+        let host = crate::host::host().unwrap();
+        for bytes in [65536, 1048576, 16777216] {
+            for placed in [false, true] {
+                let make = || {
+                    if placed {
+                        host.uav_buffer_in_heap(Pool::Copies, bytes).map(|(b,h)| (b,Some(h)))
+                    } else {
+                        host.uav_buffer(Pool::Copies, bytes).map(|b| (b,None))
+                    }
+                };
+                // Hold at most one spare plus a single live request. Compare
+                // direct allocation and nonblocking take with direct fallback.
+                for ahead in [false, true] {
+                    let mut samples = Vec::new();
+                    let mut misses = 0;
+                    std::thread::scope(|scope| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let (request, work) = std::sync::mpsc::sync_channel(1);
+                        if ahead {
+                            scope.spawn(move || {
+                                while work.recv().is_ok() {
+                                    if tx.send(make()).is_err() { break; }
+                                }
+                            });
+                            request.send(()).unwrap();
+                        }
+                        for _ in 0..64 {
+                            let start = Instant::now();
+                            let received = rx.try_recv().ok();
+                            let refill = received.is_some();
+                            let buffer = received.flatten().or_else(|| {
+                                misses += 1;
+                                make()
+                            }).unwrap();
+                            samples.push(start.elapsed().as_micros());
+                            if refill { let _ = request.try_send(()); }
+                            // SAFETY: this live buffer stays owned through the query.
+                            assert_ne!(unsafe { buffer.0.GetGPUVirtualAddress() }, 0);
+                            drop(buffer);
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        drop(rx);
+                        drop(request);
+                    });
+                    samples.sort_unstable();
+                    eprintln!("bytes={bytes} placed={placed} ahead={ahead} direct={misses} p50_us={} p95_us={} max_us={}", samples[31],samples[60],samples[63]);
+                }
+            }
+        }
+    }
 }
