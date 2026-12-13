@@ -680,6 +680,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
+    if pool && std::env::var_os("KESTREL_POOL_DIAG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        tracing::info!("kestrel pool: reserved {n} pages ({size} bytes)");
+    }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
