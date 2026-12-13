@@ -3338,6 +3338,25 @@ namespace GameLauncher
             }
         }
 
+        // Only inspect proxy filenames adjacent to our own runtime. Never load a DLL to identify it.
+        internal static string ProxyConflict(string directory)
+        {
+            foreach (string file in new[] { "dxgi.dll", "version.dll", "winmm.dll", "winhttp.dll", "d3d12.dll", "dbghelp.dll", "wininet.dll", "dinput8.dll" })
+            {
+                string path = System.IO.Path.Combine(directory, file);
+                if (!File.Exists(path)) continue;
+                try
+                {
+                    var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(path);
+                    if (((info.ProductName ?? "") + " " + info.FileDescription).IndexOf("OptiScaler", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return file + " (" + (info.ProductVersion ?? "unknown version") + ")";
+                }
+                catch (IOException) { return file + " (unreadable)"; }
+                catch (UnauthorizedAccessException) { return file + " (access denied)"; }
+            }
+            return null;
+        }
+
         private void Launch(bool preloadOnly)
         {
             if (PerformanceRules.Resolve(_s, null)) SaveSettings();
@@ -3351,6 +3370,12 @@ namespace GameLauncher
             if (!File.Exists(_appExe))
             {
                 Message("bin\\" + Brand.Exe + " is missing from " + _appDir + ".");
+                return;
+            }
+            string conflict = ProxyConflict(System.IO.Path.GetDirectoryName(_appExe));
+            if (conflict != null)
+            {
+                Message("Possible OptiScaler conflict beside the Kestrel runtime in bin. Move " + conflict + " out of bin before launching. Your game and imported builds are unchanged.");
                 return;
             }
             if (!GameFolderOk())
