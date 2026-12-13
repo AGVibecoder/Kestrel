@@ -2368,6 +2368,19 @@ unsafe impl Sync for Shifts {}
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Shifts {
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(super) fn test_table() -> Self {
+        // The global test heap owns its mapping until process exit.
+        Self::new(Box::leak(vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice()).as_mut_ptr())
+    }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(super) fn test_shift(&self, index: usize) -> u32 {
+        assert!(index < self.held.len());
+        // SAFETY: single-threaded test with the process-lifetime mapping above.
+        unsafe { self.card.add(index).read_volatile() }
+    }
+
     /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(card: *mut u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
@@ -3834,8 +3847,20 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the dimension.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
