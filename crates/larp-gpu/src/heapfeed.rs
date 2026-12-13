@@ -183,6 +183,8 @@ pub struct Region {
     pub to: usize,
 }
 
+mod plan;
+
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
@@ -2013,6 +2015,7 @@ fn drain(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     // have the heap shrink it.
     let mut copies = Vec::with_capacity(all.len());
     copies.extend(all.into_iter().map(|(_, q)| q));
+    plan::observe(number, &copies);
     Some((copies, buffer))
 }
 
