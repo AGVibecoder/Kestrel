@@ -90,6 +90,7 @@ Leave room for the Windows pagefile and shader cache.
 - The installer includes the runtime, Direct3D components, AMD FidelityFX libraries and launcher integration files. YouTube streaming needs internet access and the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). If playback fails, the game launcher remains usable. **+ Music** accepts local tracks.
 - Check **logs/play.log** after a failure. Include your GPU, driver, resolution and chosen preset when reporting issues. Remove personal paths before posting logs. For shader problems, compare with Native FP16 and Fast permutation disabled.
 - Use **Check for updates** to check GitHub. Click the offered version to download the installer. Close any running game first.
+- **Builds** includes Sousa’s AMD repository on GTAHub. Select **Check all for updates** to refresh the catalog, then choose a project and **All versions** to browse earlier releases. **Latest** returns to the current stable release. Only compatible standalone Windows ZIPs can be imported. Review the publisher, version and file before downloading. Imports stay separate and run only when you choose **Run build**.
 - Imported builds run separately. Use trusted sources and back up any saves in an imported folder before removing it.
 
 ## Reflection and lighting settings

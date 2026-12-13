@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Net;
 using System.Web.Script.Serialization;
@@ -215,11 +215,15 @@ namespace GameLauncher
         public override string ToString(){return name+"  ·  "+(size/1048576)+" MB";}
     }
     internal class ReleaseInfo {
+        public bool draft {get;set;} public bool prerelease {get;set;}
         public string tag_name {get;set;}
         public ReleaseAsset[] assets {get;set;}
     }
     internal class BuildSource {
         public string Name,Url,Version;
+        public bool Community {get{return Url.StartsWith("https://fluxer.com/");}}
+        public string Current="Unchecked";
+        public const int PageSize=10;
         public override string ToString(){return Name+"   ·   "+Version;}
         public static List<BuildSource> Catalog(){
             var list=new List<BuildSource>();
@@ -239,43 +243,60 @@ namespace GameLauncher
                 return m.Groups[2].Value;
             }
         }
-        static HttpWebResponse Fetch(string url){
+        static HttpWebResponse Fetch(string url,bool package=false){
+            bool fromHub=false;
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             for(int i=0;i<6;i++){
                 var uri=new Uri(url);
                 if(uri.Scheme!="https" || !uri.IsDefaultPort || uri.UserInfo!="" ||
+                    !(package && fromHub && uri.Host=="lucia.best") &&
                     !new[]{"github.com","api.github.com","git.gtahub.st","release-assets.githubusercontent.com","objects.githubusercontent.com"}.Contains(uri.Host))
                     throw new InvalidDataException("Unrecognized release host.");
                 var req=(HttpWebRequest)WebRequest.Create(uri);
                 req.UserAgent="Kestrel-Builds";req.Timeout=20000;req.ReadWriteTimeout=30000;req.AllowAutoRedirect=false;
                 var r=(HttpWebResponse)req.GetResponse();
                 if(r.StatusCode==HttpStatusCode.OK)return r;
+                fromHub=uri.Host=="git.gtahub.st";
                 using(r){url=new Uri(uri,r.Headers["Location"]).AbsoluteUri;}
             }
             throw new IOException("Too many redirects.");
         }
-        public ReleaseAsset[] Latest(){
+        T Read<T>(string suffix){
             string repo=Repo;
             string api=Url.StartsWith("https://github.com/")?"https://api.github.com":"https://git.gtahub.st/api/v1";
-            using(var r=Fetch(api+"/repos/"+repo+"/releases/latest"))
+            using(var r=Fetch(api+"/repos/"+repo+"/releases"+suffix))
             using(var input=new StreamReader(r.GetResponseStream())){
                 var buf=new char[2000000];int n=input.ReadBlock(buf,0,buf.Length);
                 if(n==buf.Length)throw new IOException("Release metadata too large.");
-                var info=new JavaScriptSerializer().Deserialize<ReleaseInfo>(new string(buf,0,n));
-                if(string.IsNullOrEmpty(info.tag_name)||info.tag_name.Any(char.IsControl))throw new IOException("No release tag.");
-                Version=info.tag_name;
-                string prefix=new Uri(Url).GetLeftPart(UriPartial.Authority)+"/"+repo+"/releases/download/";
-                return (info.assets??new ReleaseAsset[0]).Where(a=>a.size>0 && a.size<=4294967296L &&
-                    a.browser_download_url!=null && a.browser_download_url.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrEmpty(a.name) && !a.name.Any(char.IsControl) && Regex.IsMatch(a.name,@"\.zip$",RegexOptions.IgnoreCase) &&
-                    !Regex.IsMatch(a.name,@"source|linux|update|install|symbols|[-_]arc[-_]|[-_]arm64|[-_]src\b",RegexOptions.IgnoreCase))
-                    .OrderByDescending(a=>a.name.ToLowerInvariant().Contains("amd")).ThenByDescending(a=>a.name.ToLowerInvariant().Contains("full")).ToArray();
+                return new JavaScriptSerializer().Deserialize<T>(new string(buf,0,n));
             }
+        }
+        static bool Published(ReleaseInfo info){
+            return info!=null && !info.draft && !string.IsNullOrWhiteSpace(info.tag_name) && !info.tag_name.Any(char.IsControl);
+        }
+        public ReleaseInfo Latest(){
+            var info=Read<ReleaseInfo>("/latest");
+            if(!Published(info))throw new IOException("No published release.");
+            return info;
+        }
+        public ReleaseInfo[] History(int page){
+            if(page<1)throw new ArgumentOutOfRangeException("page");
+            string size=Url.StartsWith("https://github.com/")?"per_page":"limit";
+            return Read<ReleaseInfo[]>("?"+size+"="+PageSize+"&page="+page).Where(Published).ToArray();
+        }
+        public ReleaseAsset[] Packages(ReleaseInfo info){
+            string repo=Repo;
+            string prefix=new Uri(Url).GetLeftPart(UriPartial.Authority)+"/"+repo+"/releases/download/";
+            return (info.assets??new ReleaseAsset[0]).Where(a=>a!=null && a.size>0 && a.size<=4294967296L &&
+                a.browser_download_url!=null && a.browser_download_url.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrEmpty(a.name) && !a.name.Any(char.IsControl) && Regex.IsMatch(a.name,@"\.zip$",RegexOptions.IgnoreCase) &&
+                !Regex.IsMatch(a.name,@"source|add[-_]?on|linux|update|install|symbols|[-_]arc[-_]|[-_]arm64|[-_]src\b",RegexOptions.IgnoreCase))
+                .OrderByDescending(a=>a.name.ToLowerInvariant().Contains("amd")).ThenByDescending(a=>a.name.ToLowerInvariant().Contains("full")).ToArray();
         }
         public RuntimeBuild Download(string app,ReleaseAsset a){
             var temp=Path.Combine(app,Guid.NewGuid().ToString("N")+".part");
             try {
-                using(var r=Fetch(a.browser_download_url))
+                using(var r=Fetch(a.browser_download_url,true))
                 using(var input=r.GetResponseStream())
                 using(var file=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None)){
                     byte[] buf=new byte[131072];int n;
@@ -398,16 +419,54 @@ namespace GameLauncher
             File.WriteAllLines(IOPath.Combine(_other.Root,"build-options.ini"),_otherOptions.Where(x=>x.Changed).Select(o=>o.Key+" = "+o.Value));
             if(_otherGame!="")File.WriteAllText(IOPath.Combine(_other.Root,"game-dir.txt"),IOPath.GetDirectoryName(_otherGame));
         }
-        async void CheckSource(BuildSource s){
+        ReleaseInfo[] _history;
+        int _historyPage;
+        string _scanStatus="";
+        void SelectRelease(ReleaseInfo info){
+            _history=null;_assetIndex=0;
+            _source.Version=info.tag_name;
+            _assets=_source.Packages(info);
+            _notice=_assets.Length==0?"No standalone Windows ZIP. Try another version.":(info.prerelease?"Pre-release selected.":"Release selected.");
+            RefreshLibrary();
+        }
+        async void CheckAllSources(){
             if(_importing)return;
-            _source=s;_assetIndex=0;_picker=false;_assets=new ReleaseAsset[0];
-            if(s.Url.StartsWith("https://fluxer.com/")){_notice="Community link only. Use Import ZIP for a compatible Windows package.";RefreshLibrary();return;}
+            _picker=true;_history=null;_importing=true;
+            var projects=_sources.Where(x=>!x.Community).ToList();
+            int failed=0,done=0;
+            try{
+                foreach(var s in projects)s.Current="Checking…";
+                _scanStatus="Checking releases…";RefreshLibrary();
+                for(int i=0;i<projects.Count;i+=3){
+                    await Task.WhenAll(projects.Skip(i).Take(3).Select(async s=>{
+                        try{s.Current=(await Task.Run(()=>s.Latest())).tag_name;}
+                        catch(Exception){s.Current="Unavailable";failed++;}
+                        done++;
+                    }));
+                    _scanStatus=done+" / "+projects.Count+" checked · "+failed+" unavailable";
+                    RefreshLibrary();
+                }
+            }finally{_importing=false;RefreshLibrary();}
+        }
+        async void CheckSource(BuildSource s,int page=0){
+            if(_importing)return;
+            _source=s;_assetIndex=0;_picker=false;_assets=new ReleaseAsset[0];_history=null;
+            s.Version="";
+            if(s.Community){_notice="Community link only. Use Import ZIP for a compatible Windows package.";RefreshLibrary();return;}
             _importing=true;_notice="Checking "+s.Name+"…";RefreshLibrary();
             try{
-                _assets=await Task.Run(()=>s.Latest());
-                _notice=_assets.Length==0?"No standalone Windows ZIP in this release. Source, installers and split archives are unsupported.":"Latest release found.";
-            }catch(Exception e){_notice="Could not check the release. "+e.Message;}
-            finally{_importing=false;RefreshLibrary();}
+                if(page==0){
+                    var info=await Task.Run(()=>s.Latest());
+                    s.Current=info.tag_name;
+                    SelectRelease(info);
+                }else{
+                    _history=await Task.Run(()=>s.History(page));_historyPage=page;
+                    _notice=_history.Length==0?"No more releases.":"Choose a version";
+                }
+            }catch(Exception e){
+                if(page==0)s.Current="Unavailable";
+                _notice="Could not check release. "+e.Message;
+            }finally{_importing=false;RefreshLibrary();}
         }
         async void AddOther(ReleaseAsset asset){
             if(_importing||_otherProcess!=null)return;
@@ -468,6 +527,7 @@ namespace GameLauncher
         bool _picker;
         Border LibraryButton(string title,Action click,bool primary=false){
             var t=BuildText(title,14,primary?Pal.B("#190e26"):Pal.Text);
+            t.TextWrapping=TextWrapping.NoWrap;t.TextTrimming=TextTrimming.CharacterEllipsis;t.ToolTip=title;
             t.FontFamily=Pal.Semi;t.HorizontalAlignment=HorizontalAlignment.Center;
             var b=new Border{Child=t,Height=40,CornerRadius=new CornerRadius(12),Cursor=System.Windows.Input.Cursors.Hand,
                 Background=primary?(Brush)SunsetBrush():Pal.B("#462D2547"),BorderBrush=Pal.B("#50EACAE9"),BorderThickness=new Thickness(primary?0:1)};
@@ -581,46 +641,64 @@ namespace GameLauncher
             var top=new StackPanel{Margin=new Thickness(24,18,24,0)};DockPanel.SetDock(top,Dock.Top);side.Children.Add(top);
             top.Children.Add(Heading("Build library",29));
             top.Children.Add(Overline("WINDOWS    /    AMD     ·     "+_sources.Count+" PROJECTS"));
-            var select=LibraryButton(_picker?"Close list     ⌃":(_source==null?"Browse releases":_source.Name+"    "+_source.Version)+"     ⌄",delegate{_picker=!_picker;RefreshLibrary();});
+            var select=LibraryButton(_picker?"Close list     ⌃":(_source==null?"Browse releases":_source.Name+"    "+_source.Version)+"     ⌄",delegate{if(_importing)return;_picker=!_picker;RefreshLibrary();});
             top.Children.Add(select);
+            var scan=TextButton("Check all for updates",delegate{CheckAllSources();});
+            scan.Margin=new Thickness(0,7,0,3);top.Children.Add(scan);
             var list=new StackPanel{Margin=new Thickness(24,6,24,8)};
             var open=LibraryButton("Open Imported Builds",delegate{try{OpenExplorer(RuntimeLibrary.EnsureLibrary(_appDir));}catch(Exception e){Message(e.Message);}});
             open.Margin=new Thickness(24,0,24,14);open.ToolTip="Each folder includes that build’s saves and settings.";
             DockPanel.SetDock(open,Dock.Bottom);side.Children.Add(open);
             if(_picker){
+                if(_scanStatus!="")list.Children.Add(BuildText(_scanStatus,12,Pal.Muted));
                 foreach(var src in _sources){
-                    var b=LibraryButton(src.Name+"    ·    "+src.Version,()=>CheckSource(src));
+                    var b=LibraryButton(src.Name+"    ·    "+(src.Community?"Community":src.Current),()=>CheckSource(src));
                     b.ToolTip=src.Url;b.Margin=new Thickness(0,0,0,4);list.Children.Add(b);
                 }
             }else{
                 if(_source!=null){
                     var links=BuildRow(top);
-                    links.Children.Add(TextButton("Check latest",delegate{CheckSource(_source);}));
+                    if(!_source.Community){
+                        links.Children.Add(TextButton("Latest",delegate{CheckSource(_source);}));
+                        var versions=TextButton("All versions",delegate{CheckSource(_source,1);});
+                        versions.Margin=new Thickness(16,0,0,0);links.Children.Add(versions);
+                    }
                     var site=TextButton("Project page  ↗",delegate{Process.Start(new ProcessStartInfo(_source.Url){UseShellExecute=true});});
-                    site.Margin=new Thickness(28,0,0,0);links.Children.Add(site);links.Margin=new Thickness(4,12,0,8);
+                    site.Margin=new Thickness(16,0,0,0);links.Children.Add(site);links.Margin=new Thickness(4,12,0,8);
                     if(_assets.Length>0){
                         var a=_assets[_assetIndex];
-                        var file=BuildText(a.name,13,Pal.Muted);file.ToolTip=a.name;file.TextTrimming=TextTrimming.CharacterEllipsis;file.TextWrapping=TextWrapping.NoWrap;top.Children.Add(file);
-                        if(_assets.Length>1)top.Children.Add(TextButton("Next ZIP    "+(_assetIndex+1)+" / "+_assets.Length+"    ›",delegate{_assetIndex=(_assetIndex+1)%_assets.Length;RefreshLibrary();}));
-                        var dl=LibraryButton("Download    ·    "+(a.size/1048576)+" MB",()=>AddOther(a));dl.Margin=new Thickness(0,7,0,0);top.Children.Add(dl);
+                        var file=BuildText(a.name,13,Pal.Muted);file.ToolTip=a.name;file.TextTrimming=TextTrimming.CharacterEllipsis;file.TextWrapping=TextWrapping.NoWrap;list.Children.Add(file);
+                        if(_assets.Length>1)list.Children.Add(TextButton("Next ZIP    "+(_assetIndex+1)+" / "+_assets.Length+"    ›",delegate{_assetIndex=(_assetIndex+1)%_assets.Length;RefreshLibrary();}));
+                        var dl=LibraryButton("Download    ·    "+(a.size/1048576)+" MB",()=>AddOther(a));dl.Margin=new Thickness(0,7,0,0);list.Children.Add(dl);
                     }
                 }
-                var notice=BuildText(_notice,12,Pal.Muted);notice.MaxHeight=40;notice.ToolTip=_notice;top.Children.Add(notice);
-                top.Children.Add(Overline("INSTALLED    /    "+builds.Count));
-                foreach(var item in builds){
-                    var active=_other!=null&&item.Id==_other.Id;
-                    var entry=LibraryButton((active?"●    ":"")+item.DisplayName,delegate{try{PickOther(item);}catch(Exception e){_notice=e.Message;}RefreshLibrary();});
-                    entry.ToolTip=item.Label;entry.Margin=new Thickness(0,0,0,5);
-                    if(active){entry.Background=Pal.B("#473C244C");entry.BorderBrush=Pal.B("#FF89AF");}
-                    var installed=new DockPanel();
-                    var remove=TextButton("Remove",delegate{RemoveImported(item);});
-                    remove.Foreground=Pal.B("#FFA0BA");remove.VerticalAlignment=VerticalAlignment.Center;remove.Margin=new Thickness(10,0,0,4);
-                    DockPanel.SetDock(remove,Dock.Right);installed.Children.Add(remove);
-                    ((TextBlock)entry.Child).TextTrimming=TextTrimming.CharacterEllipsis;((TextBlock)entry.Child).TextWrapping=TextWrapping.NoWrap;
-                    installed.Children.Add(entry);list.Children.Add(installed);
+                var notice=BuildText(_notice,12,Pal.Muted);notice.MaxHeight=40;notice.ToolTip=_notice;list.Children.Add(notice);
+                if(_history!=null){
+                    var nav=BuildRow(list);
+                    if(_historyPage>1)nav.Children.Add(TextButton("‹ Newer    ",(sender,args)=>CheckSource(_source,_historyPage-1)));
+                    if(_history.Length>=BuildSource.PageSize)nav.Children.Add(TextButton("Older ›",(sender,args)=>CheckSource(_source,_historyPage+1)));
+                    foreach(var release in _history){
+                        var label=release.tag_name+(release.prerelease?" · Preview":"");
+                        var row=LibraryButton(label,()=>SelectRelease(release));
+                        row.ToolTip=label;row.Margin=new Thickness(0,0,0,4);list.Children.Add(row);
+                    }
+                }else{
+                    list.Children.Add(Overline("INSTALLED    /    "+builds.Count));
+                    foreach(var item in builds){
+                        var active=_other!=null&&item.Id==_other.Id;
+                        var entry=LibraryButton((active?"●    ":"")+item.DisplayName,delegate{try{PickOther(item);}catch(Exception e){_notice=e.Message;}RefreshLibrary();});
+                        entry.ToolTip=item.Label;entry.Margin=new Thickness(0,0,0,5);
+                        if(active){entry.Background=Pal.B("#473C244C");entry.BorderBrush=Pal.B("#FF89AF");}
+                        var installed=new DockPanel();
+                        var remove=TextButton("Remove",delegate{RemoveImported(item);});
+                        remove.Foreground=Pal.B("#FFA0BA");remove.VerticalAlignment=VerticalAlignment.Center;remove.Margin=new Thickness(10,0,0,4);
+                        DockPanel.SetDock(remove,Dock.Right);installed.Children.Add(remove);
+                        ((TextBlock)entry.Child).TextTrimming=TextTrimming.CharacterEllipsis;((TextBlock)entry.Child).TextWrapping=TextWrapping.NoWrap;
+                        installed.Children.Add(entry);list.Children.Add(installed);
+                    }
+                    var import=LibraryButton("+    Import ZIP",()=>AddOther(null));import.Margin=new Thickness(24,4,24,7);
+                    DockPanel.SetDock(import,Dock.Bottom);side.Children.Add(import);
                 }
-                var import=LibraryButton("+    Import ZIP",()=>AddOther(null));import.Margin=new Thickness(24,4,24,7);
-                DockPanel.SetDock(import,Dock.Bottom);side.Children.Add(import);
             }
             side.Children.Add(new ScrollViewer{Content=list,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
             var main=new DockPanel{Margin=new Thickness(32,20,32,20)};page.Children.Add(main);
