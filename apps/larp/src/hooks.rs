@@ -296,9 +296,24 @@ mod ui_pool_tests {
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// LarpCity AMD rc.3 (#4585). Native 4K Ultra can exceed 2 GiB.
+/// Reserve the largest whole number of 64 KiB pages that fits the
+/// title's 32-bit byte count. This does not enable resource sharing.
+const ALIAS_PAGES: u32 = u32::MAX / (64 * 1024);
+
+#[test]
+fn render_target_pool_fits_native_4k_and_u32() {
+    let bytes = u64::from(ALIAS_PAGES) * 65536;
+    assert!(bytes >= 2560 * 1024 * 1024);
+    assert!(u32::try_from(bytes).is_ok());
+    assert!(u32::try_from(bytes + 65536).is_err());
+    assert_eq!(ALIAS_PAGES as usize * 8, 524_280);
+}
+
+#[test]
+fn unknown_build_skips_capacity_changes() {
+    capacities("unknown-build", 0);
+}
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
