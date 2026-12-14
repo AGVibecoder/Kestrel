@@ -2,12 +2,20 @@
 ;   /DStage=<folder with the files to install> /DTag=v1.1 /DNumVersion=1.1.0.0 /DOutDir=... /DOutName=...
 ; Files are installed as they are; settings, saves and caches are never part of it.
 
-#define Product "Kestrel 3.0"
+#ifdef LocalGraphics
+#define Product "Kestrel Graphics Local"
+#else
+#define Product "Kestrel 3.1"
+#endif
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"
 
 [Setup]
+#ifdef LocalGraphics
+AppId={{28321D67-3AA2-47EF-84DD-F82B96C68546}
+#else
 AppId={{966F07B2-3622-4467-AD18-21D87C36FA0A}
+#endif
 AppName={#Product}
 AppVersion={#Tag}
 AppVerName=Kestrel {#Tag}

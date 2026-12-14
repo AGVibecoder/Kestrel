@@ -1050,8 +1050,35 @@ fn unused_left_out(p: &Pending) -> bool {
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
+static ARCHIVE_VARIANT: OnceLock<super::created::Listed> = OnceLock::new();
+
 fn queue_variant(base: &Arc<Pending>, recipe: super::created::Listed) {
-    let extra = shared(Pending::new(base.shaders.clone(), recipe.graphics()));
+    if !base.shaders.iter().map(|s| (s.stage, &s.hash)).eq(recipe.shaders.iter().map(|(s,h)| (*s,h))) {
+        // The archive scan may still be in progress. Resolve at the phase barrier.
+        let _ = ARCHIVE_VARIANT.set(recipe);
+        return;
+    }
+    queue_pair(base.shaders.clone(), &recipe);
+}
+
+fn queue_archive_variant() {
+    let Some(recipe) = ARCHIVE_VARIANT.get() else { return };
+    let programs: Option<Vec<_>> = {
+        let table = super::SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = table.as_ref() else { return };
+        recipe.shaders.iter().map(|(stage, hash)| {
+            table.values().find(|s| s.stage == *stage && s.hash == *hash).cloned()
+        }).collect()
+    };
+    if let Some(programs) = programs {
+        queue_pair(programs, recipe);
+    } else {
+        tracing::warn!(key = recipe.key(), "preload: shader pair unavailable in title archive");
+    }
+}
+
+fn queue_pair(shaders: Vec<Arc<Shader>>, recipe: &super::created::Listed) {
+    let extra = shared(Pending::new(shaders, recipe.graphics()));
     queue(&extra);
     queue(&shared(Pending::quad_of(&extra)));
 }
@@ -1068,7 +1095,7 @@ pub(crate) fn created(p: Pending, record: &super::created::Record) -> Arc<Pendin
         && !PHASES_READY.load(Ordering::Acquire)
     {
         queue(&shared(Pending::quad_of(&p)));
-        if let Some(extra) = super::created::variants::from_record(p.key(), record) {
+        for extra in super::created::variants::from_record(p.key(), record) {
             queue_variant(&p, extra);
         }
     }
@@ -1121,8 +1148,10 @@ fn listed() {
             queue(&p);
             queued += 1;
             if p.graphics.is_some() {
-                if every_variant && let Some(extra) = super::created::variants::from_list(p.key(), listed) {
-                    queue_variant(&p, extra);
+                if every_variant {
+                    for extra in super::created::variants::from_list(p.key(), listed) {
+                        queue_variant(&p, extra);
+                    }
                 }
                 if with_variant.contains(p.key()) {
                     queue(&shared(Pending::quad_of(&p)));
@@ -1213,6 +1242,12 @@ pub fn wait_until_all_made() {
         || WAITING.load(Ordering::Acquire) > 0
     {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if keep_all() && ARCHIVE_VARIANT.get().is_some() {
+        queue_archive_variant();
+        while WAITING.load(Ordering::Acquire) > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     // Count successful resident PSOs only, never queued or excluded ones.
     let variants = {

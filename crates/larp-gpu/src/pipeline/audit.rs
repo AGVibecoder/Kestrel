@@ -37,7 +37,25 @@ pub(super) fn measure<T, E>(
     call: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     if !STARTED.load(Ordering::Acquire) {
-        return call();
+        static WATCH: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            std::env::var("KESTREL_TRACE_PRELOAD")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|s| s.len() == 32)
+                .map(str::to_owned)
+                .collect()
+        });
+        let result = call();
+        if WATCH.iter().any(|target| target == name) {
+            tracing::info!(
+                name,
+                kind,
+                cached,
+                ok = result.is_ok(),
+                "kestrel watched preload"
+            );
+        }
+        return result;
     }
     let started = Instant::now();
     let result = call();

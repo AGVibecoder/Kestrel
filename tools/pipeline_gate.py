@@ -13,7 +13,7 @@ def verify(text, engine):
         raise ValueError("Expected one audited session")
     start = starts[0]
     crc = zlib.crc32(engine.read_bytes())
-    for item in ("keep=true", "variants=59", f"engine_crc={crc}"):
+    for item in ("keep=true", "variants=110", f"engine_crc={crc}"):
         if not crc or item not in lines[start].split():
             raise ValueError(f"Missing startup evidence for {item}")
     playing = False
@@ -51,4 +51,4 @@ if __name__ == "__main__":
     parser.add_argument("engine", type=Path)
     args = parser.parse_args()
     verify(args.log.read_text(encoding="utf-8", errors="replace"), args.engine)
-    print("PASS: verified 59 resident pairs and zero late pipeline activity")
+    print("PASS: verified 110 resident pairs and zero late pipeline activity")

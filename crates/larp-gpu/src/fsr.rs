@@ -27,6 +27,8 @@
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
 
+pub(crate) mod xess;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -189,6 +191,7 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    xess: Mutex<Option<xess::Session>>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -347,7 +350,12 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    let xess = if library == ffx::Library::Amd {
+        xess::Session::requested(backend.device, title.max_upscale, title.flags)
+    } else {
+        None
+    };
+    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context), xess: Mutex::new(xess) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -463,7 +471,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let mut sr = runtime.xess.lock().unwrap_or_else(|e| e.into_inner());
+            if sr.as_mut().is_some_and(|session| session.dispatch(&d)) {
+                result = Some(ffx::OK);
+            } else {
+                if sr.as_mut().is_some_and(|session| session.take_reset()) {
+                    d.reset = 1;
+                }
+                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);

@@ -113,7 +113,7 @@ fn ready(upscaler: u32) -> bool {
 fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
-        FSR => "FSR",
+        FSR => crate::fsr::xess::label(),
         DITTO => "DittoSR",
         _ => "the title's own",
     }
@@ -290,7 +290,7 @@ pub fn active_upscaler_label() -> (&'static str, String) {
     };
     let up = match upscaler_of(raw) {
         DLSS => "DLSS",
-        FSR => "FSR",
+        FSR => crate::fsr::xess::label(),
         DITTO => "DittoSR",
         _ => "Title",
     };

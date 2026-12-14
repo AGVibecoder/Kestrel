@@ -1,14 +1,24 @@
-# Kestrel 3.0
+# Kestrel 3.1
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
 **[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
 
+## New in 3.1
+
+Open **Settings → Graphics → Upscaler**, select a mode and restart the game. Existing profiles keep their current upscaler and frame generation settings.
+
+- **Intel XeSS** is included. Native runs at your chosen resolution with XeSS anti-aliasing. Quality renders at about 67% per dimension. For these new modes, Set in game defaults to Quality. Choose Off · 1:1 for native rendering without this pass.
+- **OptiScaler** uses XeSS input and starts with XeSS output. Its runtime and all 164 replacement shader files are installed separately. Imported builds and regular Play use their own paths. The overlay identifies the input. Frame generation remains a separate Kestrel setting.
+- **Pipeline preload** now prepares 110 known graphics state pairs, up from 59. Three previously late cached loads moved to startup in a six-scene test. New states can still compile during play. A separate XeSS Native run recorded 13 post-startup compiles and zero cached loads.
+- **Dynamic weather recovery** is an optional Graphics toggle for supported game builds. It attempts to restore weather progression when a script leaves it stuck. It starts off, requires a restart and does not force rain. Natural rain remains unverified.
+- **Compatibility**. Keep AMD FSR installed for fallback. The new options use existing frame generation controls. XeSS frame generation and the separate neural rendering package are excluded. Test results are hardware-specific. Direct XeSS Native rendered at 2560×1440 on the test PC. OptiScaler passed a Direct3D 12 dispatch test. Full gameplay coverage across GPUs remains unverified.
+
 ## Getting started
 
 Fresh installations open **Easy Setup** with **Recommended** selected. Choose the game folder, check your resolution and select **Finish setup**. Returning players go straight to Play after completing setup. To try the new defaults, open **Setup → Easy → Recommended**.
 
-There are a lot of settings in 3.0. Start with a preset and adjust resolution, frame generation and upscaling to suit your PC. I’ll keep tuning these settings and plan to release GPU-specific presets for at least the **AMD RDNA 3 family**. Those presets are still in development.
+There are a lot of settings in 3.1. Start with a preset and adjust resolution, frame generation and upscaling to suit your PC. I’ll keep tuning these settings and plan to release GPU-specific presets for at least the **AMD RDNA 3 family**. Those presets are still in development.
 
 | Setting | Recommended starting point |
 |---|---|
@@ -25,13 +35,12 @@ For more FPS, try FSR Quality or a lower resolution. With GPU headroom, try 3840
 
 - **Launcher**. Easy and Advanced setup, a preset card at the top, custom presets in Advanced, independent width and height resizing, and a visible Report issue button on the main screen. The music panel keeps its space during playback changes.
 - **Display and controls**. Separate Desired FPS and FPS cap controls, HDR brightness controls, 3840×1200 support and automatic Hor+. F1 limits editing to unlocked live settings. Mouse side-button and trigger bindings have been corrected.
-- **Pipeline preparation**. Cache validation, memory-pressure controls during preload and 59 additional graphics states with their quad-mask variants. The game waits for queued work before gameplay. Unseen states can still need work later. Diagnostics now separate driver loads, uncached calls and waits.
+- **Pipeline preparation**. Cache validation, memory-pressure controls during preload and 110 additional graphics states with their quad-mask variants. The game waits for queued work before gameplay. Unseen states can still need work later. Diagnostics now separate driver loads, uncached calls and waits.
 - **Rendering and stability**. Updates to buffer views, FP16 interpolation, upload and staging reuse, texture readbacks, storage cancellation and GPU memory handling. Alias sharing stays disabled. Optional diagnostics help correlate input transitions and streaming pressure with long frames.
-- **Compatibility**. OptiScaler conflict detection, XeSS initialization tests and neural runtime checks are preparatory work. 3.0 does not bundle these as new playable rendering modes. Weather recovery remains opt-in.
 
 ## Recommended PC specs
 
-| Component | Recommended for Kestrel 3.0 |
+| Component | Recommended for Kestrel 3.1 |
 |---|---|
 | CPU | 8 cores / 16 threads or more, with AVX2 support |
 | Graphics card | AMD Radeon RDNA 2 or newer with DirectX 12, Shader Model 6.6 and hardware ray tracing (DXR) |
@@ -171,7 +180,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 3.0.0.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [3.0 notes](docs/3.0.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 3.1.0.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [3.1 notes](docs/3.1.md) for rendering and startup details.
 
 ## Transferring Your Savefile
 
@@ -229,3 +238,9 @@ Below is a complete breakdown of everything built and shipped across Kestrel rel
 - **Portable `x86-64` Release Compilation (`.cargo/config.toml`):** Removed `-C target-cpu=native` so compiled binaries run across all user CPUs without AVX-512/host-ISA `0xC0000005` crashes.
 - **Safe `perf_flags` Defaults (`crates/larp-gpu/src/perf_flags.rs`):** Keeps all 7 proven `v1.3.5` optimizations enabled by default while gating newer speculative fast-paths (`LARP_OPT_DRAW_FAST`, `LARP_OPT_BARRIER_DEDUP`, `LARP_OPT_EARLY_COPY`, `LARP_OPT_PRE_COPY`) behind opt-in env flags (`=1`), resolving `0x887A0005` descriptor heap page faults and `0xC0000005` access violations on RDNA 2 (RX 6000), RDNA 3 (RX 7000), and RDNA 4 (RX 9000) hardware.
 - **Clean Release Packaging (`launcher/build-installer.ps1`):** Pulls directly from `target\release\larp.exe`, strips devbuild labels (`v1.3.8 · Release build`), and excludes local `cache\`, `logs\`, and `data\` folders from `Kestrel-Setup.exe`.
+
+## Graphics components
+
+- [Intel XeSS SDK](https://github.com/intel/xess/tree/de0fb9c1c510661c571164e1418ceca8101dab69) with the Intel Simplified Software License included beside each runtime.
+- [OptiScaler](https://github.com/optiscaler/OptiScaler) via [RedDukeDev 1.4.1](https://github.com/RedDukeDev/dlss5-nr-amd-custom/releases/tag/1.4.1). [Matching OptiScaler source and build instructions](https://github.com/RedDukeDev/OptiScaler/tree/4cc159a2473ed9a23c7a3d8e73f61619da5d5c88). The isolated winmm.dll is the unmodified OptiScaler binary from that package. Its GPL license is included. Kestrel configures XeSS input and output in OptiScaler.ini.
+- Weather recovery by [sov87](https://github.com/sov87/larp-weather-fix). Thanks to the AMD FidelityFX contributors.

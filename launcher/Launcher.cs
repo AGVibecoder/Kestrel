@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v3.0.0";
+        public const string Version = "v3.1.0";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -132,8 +132,8 @@ namespace GameLauncher
 
             // Graphics
             Add("upscaler", "Upscaler", Kind.Choice, InGame,
-                "Choose AMD FSR with Native quality for a crisp 1:1 picture. FSR Native applies its own anti-aliasing. Off · 1:1 also disables that pass. Game preset renders at 67%.",
-                G(), C("AMD FSR", "fsr"), C("Off · 1:1", "off"), C("Game preset · 67%", "game"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
+                "XeSS and OptiScaler use Quality when set in game. Restart to switch. Choose AMD FSR with Native quality for a crisp 1:1 picture. FSR Native applies its own anti-aliasing. Off · 1:1 also disables that pass. Game preset renders at 67%.",
+                G(), C("AMD FSR", "fsr"), C("Intel XeSS", "xess"), C("OptiScaler (XeSS input)", "optiscaler"), C("Off · 1:1", "off"), C("Game preset · 67%", "game"), C("DLSS (NVIDIA)", "dlss"), C("DittoSR", "dittosr"));
             Add("upscaler_mode", "Upscaler quality", Kind.Choice, InGame,
                 "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
                 G(), C("Native", "native"), C("Ultra quality", "ultra quality"), C("Quality", "quality"),
@@ -178,6 +178,7 @@ namespace GameLauncher
                 G(), C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
             Add("volumetrics_full_res", "Volumetric full resolution", Kind.Choice, InGame, "Ray-march volumetrics at unclamped full resolution (saved to settings.ini).",
                 G(), C("Off", "off"), C("On", "on"));
+            Toggle("weather_recovery", "Dynamic weather recovery", false, "Restore the weather cycle when scripted weather stays stuck. Experimental on supported game builds. Restart to apply. This does not force rain.");
             Add("neural", "Neural rendering", Kind.Choice, InGame,
                 "DLSS 5 neural rendering over the upscaled picture, on AMD through the dlss5nr runtime. The number is the network's share of the picture's size: lower is faster. Needs an upscaler on.",
                 G(), C("Off", "off"), C("0.25"), C("0.33"), C("0.5"), C("0.75"), C("1"));
@@ -411,7 +412,7 @@ namespace GameLauncher
 
         internal static string Configure21(System.Collections.Specialized.StringDictionary env, Func<string, string> get)
         {
-            var note = "Kestrel 3.0.0";
+            var note = "Kestrel 3.1.0";
             foreach (string key in new[] { "KESTREL_RT_SITES", "LARP_TEXTURE_AT_CACHE", "LARP_COPY_MEMO", "LARP_DESCRIPTOR_STRIPES" })
             {
                 env[key] = get(key.ToLowerInvariant()) == "0" ? "0" : "1";
@@ -954,7 +955,7 @@ namespace GameLauncher
                 case "game": return new[] { "game_dir", "console" };
                 case "display": return new[] { "resolution", "display_mode", "fps", "desired_fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
                 case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
-                                                "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res",
+                                                "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res", "weather_recovery",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
                 case "performance": return new[] { "kestrel_rt_sites", "larp_texture_at_cache", "larp_copy_memo", "larp_descriptor_stripes",
                                                    "pipeline_mode", "preload_threads", "pipeline_wait", "stream_budget",
@@ -3338,6 +3339,24 @@ namespace GameLauncher
                 Message("bin\\" + Brand.Exe + " is missing from " + _appDir + ".");
                 return;
             }
+            string launchExe = _appExe;
+            if (Get("upscaler") == "optiscaler")
+            {
+                launchExe = System.IO.Path.Combine(_binDir, "OptiScalerRuntime", Brand.Exe);
+                string folder = System.IO.Path.GetDirectoryName(launchExe);
+                if (!File.Exists(launchExe) || !File.Exists(System.IO.Path.Combine(folder, "winmm.dll")) ||
+                    !File.Exists(System.IO.Path.Combine(folder, "OptiScaler.ini")))
+                {
+                    Message("The isolated OptiScaler installation is incomplete. Repair Kestrel or choose another upscaler.");
+                    return;
+                }
+            }
+            if ((Get("upscaler") == "xess" || Get("upscaler") == "optiscaler") &&
+                !File.Exists(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(launchExe), "libxess.dll")))
+            {
+                Message("The Intel XeSS runtime is missing. Repair Kestrel or choose another upscaler.");
+                return;
+            }
             string conflict = ProxyConflict(System.IO.Path.GetDirectoryName(_appExe));
             if (conflict != null)
             {
@@ -3369,7 +3388,7 @@ namespace GameLauncher
 
             var psi = new ProcessStartInfo
             {
-                FileName = _appExe,
+                FileName = launchExe,
                 Arguments = args.ToString(),
                 WorkingDirectory = _appDir,
                 UseShellExecute = false,
@@ -3484,6 +3503,7 @@ namespace GameLauncher
                 }
             }
 
+            if (Get("weather_recovery") == "1") env["LARP_WEATHER_FIX"] = "1";
             foreach (var part in Get("overrides").Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 int eq = part.IndexOf('=');
@@ -3511,7 +3531,7 @@ namespace GameLauncher
             {
                 File.WriteAllText(_logFile,
                     "=== Launcher started at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===" + Environment.NewLine +
-                    preNote + "Command: " + _appExe + " " + psi.Arguments + Environment.NewLine, new UTF8Encoding(false));
+                    preNote + "Command: " + launchExe + " " + psi.Arguments + Environment.NewLine, new UTF8Encoding(false));
 
                 var lockedBefore = LockedAmdCacheFiles();
                 psi.EnvironmentVariables.Remove("KESTREL_STARTUP_HWND");
@@ -4084,12 +4104,28 @@ namespace GameLauncher
 
         // ---------------------------------------------------------------- GitHub auto-updater
 
+        internal static void ConfigureSuperResolution(System.Collections.Specialized.StringDictionary env, string mode, string quality)
+        {
+            env.Remove("KESTREL_SR");
+            env.Remove("KESTREL_XESS_QUALITY");
+            if (mode != "xess" && mode != "optiscaler") return;
+            // Keep the existing FidelityFX resource bridge and fallback context.
+            env["LARP_UPSCALER"] = "fsr";
+            env["KESTREL_SR"] = mode;
+            string[] modes = { "ultra performance", "performance", "balanced", "quality", "ultra quality", "", "native" };
+            int index = Array.IndexOf(modes, quality);
+            if (index < 0 || index == 5) index = 3;
+            env["KESTREL_XESS_QUALITY"] = (100 + index).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(modes[index]);
+        }
+
         private void ConfigureRendering(System.Collections.Specialized.StringDictionary env)
         {
             string quality = Get("upscaler_mode");
             env.Remove("LARP_UPSCALER_SCALE");
             if (!string.IsNullOrEmpty(quality) && quality != Opts.InGame)
                 env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(quality);
+            ConfigureSuperResolution(env, Get("upscaler"), quality);
             ConfigureNative(env, Get("upscaler"));
             string count = Get("frame_generation");
             bool off = count == "off" || Get("upscaler") == "off" || Get("upscaler") == "game";
