@@ -125,7 +125,7 @@ namespace GameLauncher {
         var actions=BuildRow(body);actions.Margin=new Thickness(0,22,0,0);
         _playLabel=Heading("PLAY      ▶",20);_playLabel.HorizontalAlignment=HorizontalAlignment.Center;
         _playButton=new Border{Width=186,Height=54,CornerRadius=new CornerRadius(14),Child=_playLabel};
-        _playButton.MouseLeftButtonUp+=delegate{Launch(false);};
+        _playButton.MouseLeftButtonUp+=delegate{if(_hiddenLoading!=null)ReopenArtwork();else if(_running==null)Launch(false);};
         actions.Children.Add(_playButton);
         var graphics=SolidButton("Graphics    ›",delegate{_settingsTab="graphics";Show("settings");});
         graphics.Margin=new Thickness(12,0,18,0);graphics.Height=54;graphics.Background=Pal.B("#90181026");graphics.BorderBrush=Pal.Muted;graphics.BorderThickness=new Thickness(1);
@@ -216,7 +216,7 @@ namespace GameLauncher {
             else if(RadioAllowed&&_resumeMusic){_resumeMusic=false;StartRadio();}
         }else if(game&&_loading==null&&_playing){
             _music.Pause();_resumeMusic=true;_playing=false;_pause.Text="▶";
-        }else if(!game&&_resumeMusic){
+        }else if((!game||_loading!=null)&&_resumeMusic){
             _resumeMusic=false;_music.Play();_playing=true;_pause.Text="Ⅱ";
         }
         if(game||WindowState==WindowState.Minimized||!IsLoaded){

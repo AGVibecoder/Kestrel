@@ -1261,7 +1261,15 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        // Reuse ordinary change sets. Discard large one-off allocations
+        // so sparse passes do not repeatedly walk an oversized hash table.
+        if changed.capacity() > 4096 {
+            return std::mem::take(&mut *changed).into_iter().collect();
+        }
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        changed.drain().collect()
     }
 
     /// Whether title slot `index` is among those the next

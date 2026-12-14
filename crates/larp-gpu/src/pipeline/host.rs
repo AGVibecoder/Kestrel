@@ -751,6 +751,7 @@ impl HostPipeline {
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
+                super::make::check_allocation_error(e.code().0);
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
@@ -788,6 +789,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
+                    super::make::check_allocation_error(e.code().0);
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
                     return None;
@@ -850,6 +852,7 @@ impl HostPipeline {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
                 Err(e) => {
+                    super::make::check_allocation_error(e.code().0);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
                     return None;
@@ -969,6 +972,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                super::make::check_allocation_error(e.code().0);
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
                 return None;

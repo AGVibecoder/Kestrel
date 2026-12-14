@@ -75,3 +75,5 @@ YouTube streams remain hosted by their respective publishers. Artist credits app
   console's own opacity test), the bodies' first instructions, the candidates' missing barycentrics, and the bottom
   structure's header +60 and the triangle's order byte, listed as the order byte and a base. Its third walk (the third
   view's, whose body keeps the nearest front face) is ours.
+
+Kestrel 3.2 adapts radar detection, viewport and scissor mapping from [LarpCity AMD 1.3.1](https://github.com/larpcity/larp/tree/87f901788e88df0760a3dc486fed022a2755e2e5/crates/larp-gpu/src), GPL-3.0-or-later. Kestrel adds user-selected safe margins.

@@ -89,6 +89,7 @@ pub fn stall_sampler(
     diag::set_sampler(diag::Sampler { threads, sample, locate, times, function_start });
 }
 mod draw;
+mod hud_layout;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

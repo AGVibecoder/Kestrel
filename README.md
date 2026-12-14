@@ -1,4 +1,25 @@
-# Kestrel 3.1
+# Kestrel 3.5
+
+**[Download Kestrel-Setup.exe for Windows x64](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)**
+
+Close the game and launcher, back up your saves, and install to your existing Kestrel folder to retain your settings. Players need their own game files. The source ZIP is for developers.
+
+## Kestrel Preset
+
+Select **Kestrel Preset** in Setup or Settings and confirm your display resolution. It now uses **AMD FSR Balanced**, sharpening **1** and **frame generation off**. Balanced renders at about 58% of each output dimension before upscaling. This trades fine detail for less GPU work. Existing settings are preserved on upgrade. Reselect the preset to apply the change. To keep full resolution with FSR anti-aliasing, choose Native for Upscaler quality.
+
+## Changes since 3.1
+
+- The renderer reuses unchanged heap range metadata and scratch storage while refreshing buffer contents. Set `KESTREL_HEAP_SNAPSHOT=0` to disable the snapshot cache for comparison.
+- A background worker processes asynchronous saves. Periodic diagnostics use a bounded queue and can drop messages during overload. These changes aim to reduce long frames. City driving performance remains unverified.
+- Pipeline preload includes additional mesh variants. Previously unseen combinations can still require work during gameplay.
+- The loading overlay can be hidden and reopened. Setup includes save transfer and ultrawide HUD controls. The launcher requests High process priority for the Kestrel game.
+- **Builds** remembers supported downloads. Use Link folder for an existing vendor installation or Connect update source for an older import. Confirm the vendor and installed version before checking for updates.
+- Close the other build before updating. An update replaces the selected build folder. The previous folder remains alongside it for rollback. Back up saves separately before testing. Rollback restores the earlier save snapshot. New progress stays in the swapped-out copy.
+- Updates carry over data, recognized settings and explicitly compatible caches. Custom launchers and mods may remain only in the backup. Unlink removes the library entry and leaves the external installation in place.
+- **Settings → Display → Ultrawide HUD** offers centered, screen edges and custom positioning with radar scale and bottom margin. Restart the game after changing these. The experimental radar adjustment targets ultrawide gameplay. Health bar placement is unverified. Full-width pause and map screens are outside this build.
+
+## 3.1 baseline
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
@@ -29,7 +50,7 @@ There are a lot of settings in 3.1. Start with a preset and adjust resolution, f
 | Graphics | Series X, lighter shadows and volumetrics, low reflections, default textures |
 | Pipelines | Compile All, High threads |
 
-For more FPS, try FSR Quality or a lower resolution. With GPU headroom, try 3840×2160 on a 1920×1080 display or 5120×2160 on a 2560×1080 ultrawide. Doubling each dimension renders four times as many pixels. GTA’s own TAA is off. FSR Native still applies its own anti-aliasing. Choose **Upscaler Off · 1:1** to skip both.
+For more FPS, try FSR Quality or a lower resolution. With GPU headroom, try 3840×2160 on a 1920×1080 display or 5120×2160 on a 2560×1080 ultrawide. Doubling each dimension renders four times as many pixels. In **Settings → Graphics**, select **Upscaler Off · 1:1** or **Game preset · 67%** to choose **Game TAA**. It starts off and applies on next launch. For native resolution without temporal anti-aliasing, use **Off · 1:1** with **Game TAA Off**. FSR Native uses its own anti-aliasing.
 
 ## Changes since 2.1.1
 
@@ -106,11 +127,11 @@ Leave room for the Windows pagefile and shader cache.
 
 Setup and Settings keep the setting name, controls and help text. Recommendation badges and default subtitles have been removed. Ray tracing and volumetric controls still show captured game defaults inside their selectors after the first run for each console profile.
 
-On the observed Series X profile, reflection quality shows **Default (Low)** when the game controls it. Selecting **Low** explicitly stores that override. Both Game Default presets clear shadow and volumetric overrides. They save upscaling and frame generation as Off in the game settings file. Game Default still uses the game’s internal 2/3 scale, while Game Default · Native uses 1:1. The launcher rereads graphics settings after play.
+On the observed Series X profile, reflection quality shows **Default (Low)** when the game controls it. Selecting **Low** explicitly stores that override. Game Default and Kestrel Preset clear shadow and volumetric overrides and disable frame generation. Game Default uses the game’s internal 2/3 scale. Kestrel Preset uses FSR Balanced at 0.58 with sharpening set to 1. The launcher rereads graphics settings after play.
 
 ## Presets and display
 
-Quick presets and Setup list Recommended, Game Default · Native, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Both native presets turn off Keep the HUD sharp. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
+Quick presets and Setup list Recommended, Kestrel Preset, High FPS, Game Default, Tinker in-game and No FG / No upscaling in that order. Kestrel Preset disables Keep the HUD sharp while frame generation is off. Hor+ and loading artwork follow the output resolution automatically. Hor+ turns off at 16:9 or narrower.
 
 ## Native rendering and frame generation
 
@@ -157,7 +178,7 @@ Compile All still runs before gameplay when selected. Alias sharing stays disabl
 
 ## Changes in 2.0.0.11
 
-**Game Default** restores the game's graphics settings with 2/3 scaling. **Game Default · Native** restores the same settings at 1:1 with anti-aliasing off. Both disable frame generation, reset saved quality overrides including directional shadows and preserve the selected display resolution, FPS cap, controls and shader preparation settings.
+**Game Default** restores the game's graphics settings with 2/3 scaling. **Kestrel Preset** uses FSR Balanced at 0.58 with sharpening set to 1. Both disable frame generation, reset saved quality overrides including directional shadows and preserve the selected display resolution, FPS cap, controls and shader preparation settings.
 
 ## Changes in 2.0.0.10
 
@@ -180,7 +201,7 @@ Alt+Tab keeps the loading slideshow active. Return to the game to resume automat
 
 ## Source
 
-Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 3.1.0.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [3.1 notes](docs/3.1.md) for rendering and startup details.
+Run `cargo build --release -p larp` with the repository toolchain. Build the Windows launcher with `powershell -NoProfile -ExecutionPolicy Bypass -File launcher/build.ps1 -Version 3.5.0.0`. The build restores a SHA-256 pinned WebView2 SDK from NuGet. Keep the player directory, WebView2 DLLs and notices beside the launcher. The runtime belongs in `bin/kestrel.exe`. The installer supplies the additional runtime libraries. See [3.1 notes](docs/3.1.md) for rendering and startup details.
 
 ## Transferring Your Savefile
 

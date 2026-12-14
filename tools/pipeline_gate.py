@@ -13,7 +13,7 @@ def verify(text, engine):
         raise ValueError("Expected one audited session")
     start = starts[0]
     crc = zlib.crc32(engine.read_bytes())
-    for item in ("keep=true", "variants=110", f"engine_crc={crc}"):
+    for item in ("keep=true", "variants=10342", f"engine_crc={crc}"):
         if not crc or item not in lines[start].split():
             raise ValueError(f"Missing startup evidence for {item}")
     playing = False

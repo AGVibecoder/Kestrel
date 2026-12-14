@@ -72,7 +72,96 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(|| LogWriter(METER.get().then(meter_queue).flatten())),
         )
         .try_init();
+}
+
+use std::io::{self, Write};
+use std::sync::{OnceLock, mpsc};
+
+thread_local! {
+    static METER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only for periodic, disposable counters. Keep prompt, error and lifecycle
+/// events synchronous. Format on the producer to retain event timestamps.
+pub fn meter_event(f: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            METER.set(self.0);
+        }
+    }
+    let _restore = Restore(METER.replace(true));
+    f();
+}
+
+type Queue = mpsc::SyncSender<Vec<u8>>;
+
+fn meter_queue() -> Option<&'static Queue> {
+    static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(64);
+            std::thread::Builder::new()
+                .name("kestrel-meter".into())
+                .spawn(move || {
+                    while let Ok(line) = rx.recv() {
+                        let _ = io::stderr().write_all(&line);
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+struct LogWriter<'a>(Option<&'a Queue>);
+impl Write for LogWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some(tx) = self.0 {
+            // Drop this sample under backpressure. Never fall back to a
+            // blocking stderr write when the queue is full.
+            let _ = tx.try_send(data.to_vec());
+            Ok(data.len())
+        } else {
+            io::stderr().write(data)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.0.is_some() {
+            Ok(())
+        } else {
+            io::stderr().flush()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_sink_does_not_block_meter() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut writer = LogWriter(Some(&tx));
+        writer.write_all(b"first").unwrap();
+        writer.write_all(b"skip").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"first");
+        assert!(rx.try_recv().is_err());
+        writer.write_all(b"next").unwrap();
+        assert_eq!(rx.try_recv().unwrap(), b"next");
+    }
+
+    #[test]
+    fn other_logs_remain_synchronous() {
+        meter_event(|| {
+            assert!(METER.get());
+            meter_event(|| assert!(METER.get()));
+            assert!(METER.get());
+        });
+        assert!(!METER.get());
+    }
 }

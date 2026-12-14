@@ -389,7 +389,7 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if blend && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        if blend && !crate::hud_layout::active() && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
             if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
                 // Darner centers legacy UI at its authored aspect inside the scene:

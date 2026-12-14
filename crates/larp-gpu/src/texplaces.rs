@@ -438,7 +438,7 @@ const LOG_FILE: &str = "tex-drops.tsv";
 static LOG_ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LOG_T0: OnceLock<Instant> = OnceLock::new();
 
-fn log_on() -> bool {
+pub(crate) fn log_on() -> bool {
     on() || crate::texlinks::on()
 }
 

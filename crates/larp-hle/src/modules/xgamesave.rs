@@ -69,10 +69,40 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
-static SAVES: Mutex<()> = Mutex::new(());
+static SAVES: Mutex<std::collections::VecDeque<std::sync::Arc<()>>> =
+    Mutex::new(std::collections::VecDeque::new());
+static TURN: std::sync::Condvar = std::sync::Condvar::new();
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+// Reserve in call order, before XAsync can move the work to another thread.
+// A dropped reservation (including a rejected async block) cannot strand later calls.
+struct Reservation(std::sync::Arc<()>);
+impl Reservation {
+    fn new() -> Self {
+        let id = std::sync::Arc::new(());
+        SAVES.lock().unwrap_or_else(|e| e.into_inner()).push_back(id.clone());
+        Self(id)
+    }
+    fn enter(self) -> SaveGuard {
+        let q = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        drop(TURN.wait_while(q, |q| {
+            !q.front().is_some_and(|id| std::sync::Arc::ptr_eq(id, &self.0))
+        }).unwrap_or_else(|e| e.into_inner()));
+        SaveGuard { _reservation: self }
+    }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut q = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|id| !std::sync::Arc::ptr_eq(id, &self.0));
+        drop(q);
+        TURN.notify_all();
+    }
+}
+struct SaveGuard { _reservation: Reservation }
+fn saves_lock() -> SaveGuard { Reservation::new().enter() }
+
+pub(super) fn drain_pending() {
+    drop(saves_lock());
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -352,6 +382,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -438,7 +469,9 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        self.commit_ordered(saves_lock())
+    }
+    fn commit_ordered(&self, _guard: SaveGuard) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -930,8 +963,29 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    submit_copy(update,block)
+}
+fn submit_copy(update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if std::env::var("KESTREL_SYNC_SAVE").as_deref() == Ok("1") {
+        return xasync::finished(block, identity, update.submit());
+    }
+    // The title can close or reuse its handle immediately after returning.
+    let copy = update.clone();
+    let turn = Reservation::new();
+    let start = std::time::Instant::now();
+    xasync::pending_save(block, identity, move || {
+        let guard = turn.enter();
+        let queued = start.elapsed();
+        let hr = copy.commit_ordered(guard);
+        tracing::info!(queue_us = queued.as_micros() as u64,
+            commit_us = start.elapsed().saturating_sub(queued).as_micros() as u64,
+            hr, "Kestrel save finished");
+        hr
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -970,3 +1024,49 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+    fn block() -> AsyncBlock {
+        AsyncBlock { queue: std::ptr::null(), context: std::ptr::null_mut(),
+            callback: None, internal: [0; 4] }
+    }
+    #[test]
+    fn in_flight_updates_own_data_and_finish_in_order() {
+        let root = std::env::temp_dir().join(format!("kestrel-save-order-{}-{}",
+            std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let dir = container_dir(&root,"snapshot");
+        let mut u = Update { dir: dir.clone(), name:"snapshot".into(), display:None,
+            changes:vec![("a".into(),Some(vec![1]))] };
+        let mut first=block();
+        let mut second=block();
+        let barrier=saves_lock();
+        assert_eq!(submit_copy(&u,&mut first),S_OK);
+        u.changes=vec![("b".into(),Some(vec![2]))];
+        assert_eq!(submit_copy(&u,&mut first),E_INVALIDARG);
+        assert_eq!(submit_copy(&u,&mut second),S_OK);
+        drop(u);
+        assert_eq!(xasync::XAsyncGetStatus(&mut second,false),xasync::E_PENDING);
+        drop(barrier);
+        assert_eq!(xasync::XAsyncGetStatus(&mut first,true),S_OK);
+        assert_eq!(xasync::XAsyncGetStatus(&mut second,true),S_OK);
+        drain_pending();
+        let c=Container {dir,name:"snapshot".into()};
+        let rows=read(&c,None).unwrap();
+        assert_eq!(rows,vec![("a".to_string(),vec![1]),("b".to_string(),vec![2])]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_commit_is_not_reported_as_success() {
+        let root = std::env::temp_dir().join(format!("kestrel-save-failure-{}-{}",
+            std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::File::create_new(&root).unwrap();
+        let mut b=block();
+        let u=Update{dir:root.join("blocked"),name:"blocked".into(),display:None,
+            changes:vec![("a".into(),Some(vec![9]))]};
+        assert_eq!(submit_copy(&u,&mut b),S_OK);
+        assert!(xasync::XAsyncGetStatus(&mut b,true)<0);
+        std::fs::remove_file(root).unwrap();
+    }
+}

@@ -163,12 +163,33 @@ pub fn game_tick() {
     }
 }
 
+// A title tick can precede world rendering by many seconds. Sample only
+// successful presents after the phase barrier, and never count the cumulative
+// draw total as the first frame. Allow interspersed generated frames.
+#[derive(Default)]
+struct WorldFrames {
+    previous: Option<u64>,
+    recent: u8,
+}
+
+impl WorldFrames {
+    fn observe(&mut self, total: u64) -> bool {
+        let Some(last) = self.previous.replace(total) else { return false };
+        let scene = total.saturating_sub(last) >= 512;
+        self.recent = (self.recent << 1) | u8::from(scene);
+        self.recent.count_ones() >= 2
+    }
+}
+
 pub(crate) fn presented() {
     static READY: std::sync::Once = std::sync::Once::new();
-    if TICK.load(Ordering::Acquire) {
-        READY.call_once(|| {
-            tracing::info!("kestrel startup: gameplay presented");
-        });
+    if READY.is_completed() || !TICK.load(Ordering::Acquire) {
+        return;
+    }
+    static SAMPLES: OnceLock<Mutex<WorldFrames>> = OnceLock::new();
+    let mut frames = SAMPLES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if frames.observe(crate::draw::drawn()) {
+        READY.call_once(|| tracing::info!("kestrel startup: gameplay presented"));
     }
 }
 
@@ -208,6 +229,17 @@ fn player(w: usize, h: usize, pitch: usize, rows: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_ticks_and_single_spikes_do_not_reveal_the_game() {
+        let mut frames = WorldFrames::default();
+        let mut total = 100_000;
+        for delta in [0, 10, 11, 12, 16, 2000, 10, 10, 10, 10, 10, 10, 10, 10, 5814, 0, 0, 0] {
+            total += delta;
+            assert!(!frames.observe(total));
+        }
+        assert!(frames.observe(total + 5820));
+    }
 
     #[test]
     fn background_time_never_spends_player_attempts() {

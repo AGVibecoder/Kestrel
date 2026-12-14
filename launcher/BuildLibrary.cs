@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.Net;
 using System.Web.Script.Serialization;
@@ -19,7 +19,9 @@ namespace GameLauncher
 {
     internal sealed class RuntimeBuild
     {
-        public string Id, Root, Name, FileName, Hash;
+        public string Id, Root, Name, FileName, Hash, Vendor, Tag, Asset;
+        public bool Linked;
+        internal string LauncherPath, LauncherHash;
         public string DisplayName {get{
             string shortName=Name.Split(new[]{" · "},StringSplitOptions.None)[0];
             var tag=Regex.Match(shortName,@"(?i)thanos[- ]larp[- ]v?(\d+(?:\.\d+)+.*)$");
@@ -31,12 +33,12 @@ namespace GameLauncher
         public bool BuiltIn { get { return Id == "builtin"; } }
     }
 
-    internal static class RuntimeLibrary
+    internal static partial class RuntimeLibrary
     {
         const long Limit = 4L * 1024 * 1024 * 1024;
         static readonly Regex Reserved = new Regex(@"^(CON|PRN|NUL|AUX|COM[1-9]|LPT[1-9])($|\.)", RegexOptions.IgnoreCase);
         static readonly Regex Engine = new Regex(@"(^|/)bin/(kestrel|larp)\.exe$", RegexOptions.IgnoreCase);
-        public static string Library(string app) { return Path.Combine(app,"Imported Builds"); }
+        public static string Library(string app) { return Path.GetFullPath(Path.Combine(app,"Imported Builds")); }
         public static string EnsureLibrary(string app){
             var dir=Library(app);
             var old=Path.Combine(app,"builds");
@@ -54,7 +56,7 @@ namespace GameLauncher
             Directory.CreateDirectory(dir);NoLink(dir);return dir;
         }
         public static bool Remove(string app,RuntimeBuild b,Func<string,bool> recycle){
-            if(b.BuiltIn)throw new IOException("Cannot remove the bundled runtime.");
+            if(b.BuiltIn||b.Linked)throw new IOException("Cannot remove the bundled runtime.");
             var current=Open(app,b.Id);
             if(!String.Equals(current.Root,b.Root,StringComparison.OrdinalIgnoreCase)||current.Hash!=b.Hash)
                 throw new IOException("Build changed. Reopen Builds.");
@@ -63,15 +65,44 @@ namespace GameLauncher
             return true;
         }
         static readonly Regex Publisher=new Regex(@"\A[a-z0-9 _.-]*launcher[a-z0-9 _.-]*\.(exe|cmd|bat)\z",RegexOptions.IgnoreCase);
+        static string FindLauncher(string root){
+            NoLink(root);
+            var files=Directory.GetFiles(root,"*",SearchOption.TopDirectoryOnly);
+            var exes=files.Where(x=>String.Equals(Path.GetExtension(x),".exe",StringComparison.OrdinalIgnoreCase)).ToArray();
+            if(exes.Length==1)return exes[0];
+            var named=files.Where(x=>Publisher.IsMatch(Path.GetFileName(x))).ToArray();
+            var native=named.Where(x=>x.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)).ToArray();
+            return native.Length==1?native[0]:named.Length==1?named[0]:null;
+        }
+        public static bool HasLauncher(RuntimeBuild b){
+            if(b==null||b.BuiltIn)return false;
+            try{
+                if(b.LauncherPath!=null)return true;
+                var file=FindLauncher(b.Root);
+                if(file==null)return false;
+                NoLink(file);
+                var record=Path.Combine(b.Root,".publisher");
+                string hash;
+                if(!b.Linked&&File.Exists(record)){
+                    NoLink(record);
+                    var pair=File.ReadAllLines(record);
+                    if(pair.Length!=2||!String.Equals(Path.GetFileName(file),pair[0],StringComparison.OrdinalIgnoreCase))return false;
+                    hash=pair[1];
+                }else{
+                    // Previously imported and linked folders have no trusted launcher record.
+                    // Keep the selection in memory without modifying the vendor folder.
+                    hash=HashFile(file);
+                }
+                b.LauncherHash=hash;b.LauncherPath=file;
+                return true;
+            }catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}catch(InvalidDataException){return false;}
+        }
         public static string Original(RuntimeBuild b){
-            var record=Path.Combine(b.Root,".publisher");
-            if(!File.Exists(record))return null;
-            var pair=File.ReadAllLines(record);
-            if(pair.Length!=2||!Publisher.IsMatch(pair[0]))return null;
-            string file=Path.Combine(b.Root,pair[0]);
-            if(!File.Exists(file))return null;
-            NoLink(b.Root);NoLink(file);
-            if(HashFile(file)!=pair[1])throw new IOException("Original launcher changed. Import a fresh ZIP.");
+            if(!HasLauncher(b))return null;
+            var file=FindLauncher(b.Root);
+            if(file==null||file!=b.LauncherPath)throw new IOException("Launcher selection changed. Select the build again.");
+            NoLink(file);
+            if(HashFile(file)!=b.LauncherHash)throw new IOException("Original launcher changed. Check the build or import a fresh ZIP.");
             return file;
         }
         static void NoLink(string dir) {
@@ -108,11 +139,28 @@ namespace GameLauncher
             if(id=="builtin")return new RuntimeBuild {Id=id,Root=app,Name="Kestrel "+Brand.Version,FileName=Brand.Exe};
             if(!Regex.IsMatch(id,@"\A(?:[a-f0-9]{32}|[a-zA-Z0-9_-]{1,40}-[a-f0-9]{10})\z"))throw new InvalidDataException("Invalid build identifier.");
             string parent=Library(app),root=Path.Combine(parent,id);
-            NoLink(parent);NoLink(root);NoLink(Path.Combine(root,"bin"));
-            string[] parts=File.ReadAllLines(Path.Combine(root,".target"));
+            NoLink(parent);NoLink(root);
+            return ReadInstall(app,id,root,null);
+        }
+        static RuntimeBuild ReadInstall(string app,string id,string slot,string overrideRoot){
+            NoLink(slot);
+            bool linked=File.Exists(Path.Combine(slot,".link"));
+            var root=overrideRoot??(linked?ExternalPath(app,File.ReadAllText(Path.Combine(slot,".link"))):slot);
+            NoLink(root);NoLink(Path.Combine(root,"bin"));
+            var records=linked&&!File.Exists(Path.Combine(root,".managed-version"))?slot:root;
+            if(linked&&records!=slot&&File.ReadAllText(Path.Combine(root,".managed-version"))!=id)
+                throw new IOException("Folder belongs to a different build.");
+            string[] parts=File.ReadAllLines(Path.Combine(records,".target"));
             if(parts.Length!=3 || !Regex.IsMatch(parts[1],@"\A(larp|kestrel)\.exe\z") ||
                !Regex.IsMatch(parts[2],@"\A[a-f0-9]{64}\z")) throw new InvalidDataException("Invalid build record.");
             var build=new RuntimeBuild {Id=id,Root=root,Name=parts[0],FileName=parts[1],Hash=parts[2]};
+            build.Linked=linked;
+            var track=Path.Combine(records,".source");
+            if(File.Exists(track)){
+                var v=File.ReadAllLines(track);
+                if(v.Length!=3)throw new InvalidDataException("Invalid update record.");
+                build.Vendor=v[0];build.Tag=v[1];build.Asset=v[2];
+            }
             NoLink(build.Exe);
             return build;
         }
@@ -142,7 +190,7 @@ namespace GameLauncher
                 yield return b;
             }
         }
-        public static RuntimeBuild Import(string app, string zipPath, string label=null) {
+        public static RuntimeBuild Import(string app, string zipPath, string label=null,BuildSource vendor=null,string assetName=null) {
             using(var file=File.OpenRead(zipPath))
             using(var zip=new ZipArchive(file,ZipArchiveMode.Read,false)) {
                 if(zip.Entries.Count>20000)throw new InvalidDataException("Too many files in this archive.");
@@ -176,7 +224,7 @@ namespace GameLauncher
                     foreach(var item in files) {
                         if(!item.Key.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))continue;
                         string relative=item.Key.Substring(prefix.Length);
-                        if(Regex.IsMatch(relative,@"^(?:\.target|\.publisher|game-dir\.txt|build-options\.ini|active-build\.txt|cache|data|logs|Imported Builds)(?:/|$)",RegexOptions.IgnoreCase))continue;
+                        if(Regex.IsMatch(relative,@"^(?:\.target|\.publisher|\.source|\.link|\.managed-version|game-dir\.txt|build-options\.ini|active-build\.txt|cache|data|logs|Imported Builds)(?:/|$)",RegexOptions.IgnoreCase))continue;
                         string dest=Path.GetFullPath(Path.Combine(stage,relative.Replace('/','\\')));
                         if(!dest.StartsWith(stage+"\\",StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Invalid runtime file path.");
                         Directory.CreateDirectory(Path.GetDirectoryName(dest));
@@ -190,14 +238,13 @@ namespace GameLauncher
                             if(left!=0)throw new InvalidDataException("Truncated entry.");
                         }
                     }
-                    var launchers=Directory.GetFiles(stage).Where(x=>Publisher.IsMatch(Path.GetFileName(x))).ToArray();
-                    var native=launchers.Where(x=>x.EndsWith(".exe",StringComparison.OrdinalIgnoreCase)).ToArray();
-                    var original=native.Length==1?native[0]:launchers.Length==1?launchers[0]:null;
+                    var original=FindLauncher(stage);
                     if(original!=null)File.WriteAllLines(Path.Combine(stage,".publisher"),new[]{Path.GetFileName(original),HashFile(original)});
                     var program=Path.Combine(stage,"bin",exe);
                     CheckImage(program);
                     var hash=HashFile(program);
                     File.WriteAllLines(Path.Combine(stage,".target"),new[]{name,exe,hash});
+                    if(vendor!=null)Track(stage,vendor,vendor.Version,assetName);
                     Directory.Move(stage,Path.Combine(parent,id));
                     return Open(app,id);
                 } finally {
@@ -311,7 +358,7 @@ namespace GameLauncher
                         if(!string.IsNullOrEmpty(a.digest)&&!digest.Equals(a.digest,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Download checksum mismatch.");
                     }
                 }
-                return RuntimeLibrary.Import(app,temp,Name+" "+Version+" · "+a.name);
+                return RuntimeLibrary.Import(app,temp,Name+" "+Version+" · "+a.name,this,a.name);
             } finally {if(File.Exists(temp))File.Delete(temp);}
         }
     }
@@ -439,7 +486,7 @@ namespace GameLauncher
                 _scanStatus="Checking releases…";RefreshLibrary();
                 for(int i=0;i<projects.Count;i+=3){
                     await Task.WhenAll(projects.Skip(i).Take(3).Select(async s=>{
-                        try{s.Current=(await Task.Run(()=>s.Latest())).tag_name;}
+                        try{var latest=await Task.Run(()=>s.Latest());s.Current=latest.tag_name;_checkedReleases[s.Url]=latest;}
                         catch(Exception){s.Current="Unavailable";failed++;}
                         done++;
                     }));
@@ -457,7 +504,7 @@ namespace GameLauncher
             try{
                 if(page==0){
                     var info=await Task.Run(()=>s.Latest());
-                    s.Current=info.tag_name;
+                    s.Current=info.tag_name;_checkedReleases[s.Url]=info;
                     SelectRelease(info);
                 }else{
                     _history=await Task.Run(()=>s.History(page));_historyPage=page;
@@ -600,6 +647,7 @@ namespace GameLauncher
         void OriginalLauncher(bool shortcut){
             try{
                 var b=_other;
+                if(!shortcut&&(_running!=null||_otherProcess!=null)){Message("Close the running game or launcher first.");return;}
                 RuntimeLibrary.Verify(b);
                 var file=RuntimeLibrary.Original(b);
                 if(file==null){Message("This package has no recognized original launcher. Check Build folder for publisher instructions.");return;}
@@ -643,8 +691,11 @@ namespace GameLauncher
             top.Children.Add(Overline("WINDOWS    /    AMD     ·     "+_sources.Count+" PROJECTS"));
             var select=LibraryButton(_picker?"Close list     ⌃":(_source==null?"Browse releases":_source.Name+"    "+_source.Version)+"     ⌄",delegate{if(_importing)return;_picker=!_picker;RefreshLibrary();});
             top.Children.Add(select);
-            var scan=TextButton("Check all for updates",delegate{CheckAllSources();});
-            scan.Margin=new Thickness(0,7,0,3);top.Children.Add(scan);
+            var scans=BuildRow(top);
+            var scan=TextButton("Check projects",delegate{CheckAllSources();});
+            scan.Margin=new Thickness(0,0,15,0);scans.Children.Add(scan);
+            scans.Children.Add(TextButton("Update all",delegate{UpdateBuilds(builds,true);}));
+            var link=TextButton("+ Link folder",delegate{LinkFolder(null);});link.Margin=new Thickness(15,0,0,0);scans.Children.Add(link);
             var list=new StackPanel{Margin=new Thickness(24,6,24,8)};
             var open=LibraryButton("Open Imported Builds",delegate{try{OpenExplorer(RuntimeLibrary.EnsureLibrary(_appDir));}catch(Exception e){Message(e.Message);}});
             open.Margin=new Thickness(24,0,24,14);open.ToolTip="Each folder includes that build’s saves and settings.";
@@ -686,11 +737,11 @@ namespace GameLauncher
                     list.Children.Add(Overline("INSTALLED    /    "+builds.Count));
                     foreach(var item in builds){
                         var active=_other!=null&&item.Id==_other.Id;
-                        var entry=LibraryButton((active?"●    ":"")+item.DisplayName,delegate{try{PickOther(item);}catch(Exception e){_notice=e.Message;}RefreshLibrary();});
+                        var entry=LibraryButton((active?"●    ":"")+item.DisplayName+UpdateBadge(item),delegate{try{PickOther(item);}catch(Exception e){_notice=e.Message;}RefreshLibrary();});
                         entry.ToolTip=item.Label;entry.Margin=new Thickness(0,0,0,5);
                         if(active){entry.Background=Pal.B("#473C244C");entry.BorderBrush=Pal.B("#FF89AF");}
                         var installed=new DockPanel();
-                        var remove=TextButton("Remove",delegate{RemoveImported(item);});
+                        var remove=TextButton(item.Linked?"Unlink":"Remove",delegate{if(item.Linked)UnlinkFolder(item);else RemoveImported(item);});
                         remove.Foreground=Pal.B("#FFA0BA");remove.VerticalAlignment=VerticalAlignment.Center;remove.Margin=new Thickness(10,0,0,4);
                         DockPanel.SetDock(remove,Dock.Right);installed.Children.Add(remove);
                         ((TextBlock)entry.Child).TextTrimming=TextTrimming.CharacterEllipsis;((TextBlock)entry.Child).TextWrapping=TextWrapping.NoWrap;
@@ -705,7 +756,7 @@ namespace GameLauncher
             var head=new StackPanel();DockPanel.SetDock(head,Dock.Top);main.Children.Add(head);
             head.Children.Add(Overline(_other==null?"GET STARTED":"SELECTED BUILD     /     "+_otherOptions.Count+" SETTINGS"));
             var titleRow=new DockPanel();
-            if(_other!=null&&File.Exists(IOPath.Combine(_other.Root,".publisher"))){
+            if(RuntimeLibrary.HasLauncher(_other)){
                 var original=LibraryButton("Open original launcher",delegate{OriginalLauncher(false);});original.Width=178;
                 var shortcut=TextButton("Create shortcut",delegate{OriginalLauncher(true);});shortcut.VerticalAlignment=VerticalAlignment.Center;
                 shortcut.Margin=new Thickness(12,0,0,0);DockPanel.SetDock(shortcut,Dock.Right);titleRow.Children.Add(shortcut);
@@ -718,6 +769,7 @@ namespace GameLauncher
                 head.Children.Add(BuildText("Choose a project on the left or import a Windows release ZIP.\nCompatible packages contain bin/larp.exe or bin/kestrel.exe.",16,Pal.Text));
                 return page;
             }
+            UpdateControls(head,_other);
             var path=BuildText(_otherGame==""?"Choose the game executable once for this build.":_otherGame,14,Pal.Muted);
             path.TextTrimming=TextTrimming.CharacterEllipsis;path.TextWrapping=TextWrapping.NoWrap;path.ToolTip=_otherGame;head.Children.Add(path);
             var tabs=BuildRow(head);tabs.Margin=new Thickness(0,10,0,8);

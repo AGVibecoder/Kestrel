@@ -1753,6 +1753,14 @@ pub fn player_position(blake3_hex: &str, base: usize) {
     };
     let _ = PLAYER.set((viewports, player, base));
     larp_hle::modules::d3d12x::chunks_install(player_at);
+    if std::env::var("KESTREL_DRIVE_PROFILE").as_deref()==Ok("1") {
+        let _=std::thread::Builder::new().name("drive-check".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Some((p,b))=player_camera_view() {
+                tracing::info!("drive-view {:?} {:.2} {:.2} {:.2} {:.3} {:.3}",larp_hle::vehicle::seat(),p[0],p[1],p[2],b[0],b[1]);
+            }
+        });
+    }
 }
 
 /// The FidelityFX object's render size as it was.

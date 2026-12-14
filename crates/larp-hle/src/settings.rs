@@ -814,12 +814,16 @@ pub unsafe fn applying(block: *mut u8) {
             tracing::warn!(%err, "could not save graphics defaults");
         }
     }
+    let taa = title_taa(
+        std::env::var("KESTREL_TITLE_TAA").ok().as_deref(),
+        std::env::var("KESTREL_TITLE_SCALE").ok().as_deref(),
+    );
     // SAFETY: the caller supplies the same writable graphics block as for
     // the other title fields. Apply even when the game resets its settings.
-    unsafe { put(block, larp_game::settings::TITLE_TAA, 0.0) };
+    unsafe { put(block, larp_game::settings::TITLE_TAA, taa) };
     let mut ours = Vec::new();
     if first {
-        ours.push("taa 0 (forced off)".to_owned());
+        ours.push(format!("taa {taa} (launcher)"));
     }
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -969,4 +973,22 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+// External reconstruction already handles anti-aliasing.
+fn title_taa(request: Option<&str>, scale: Option<&str>) -> f64 {
+    match (request, scale) {
+        (Some("2"), Some("1/1" | "2/3")) => 2.0,
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn title_taa_requires_explicit_choice_and_game_rendering() {
+    assert_eq!(title_taa(None, Some("1/1")), 0.0);
+    assert_eq!(title_taa(Some("0"), Some("2/3")), 0.0);
+    assert_eq!(title_taa(Some("2"), None), 0.0);
+    assert_eq!(title_taa(Some("2"), Some("1/1")), 2.0);
+    assert_eq!(title_taa(Some("2"), Some("2/3")), 2.0);
 }

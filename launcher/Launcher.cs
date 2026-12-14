@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v3.1.0";
+        public const string Version = "v3.5.0";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -112,6 +112,18 @@ namespace GameLauncher
                 C("2560 x 1440", "2560x1440"), C("2560 x 1600", "2560x1600"), C("3440 x 1440", "3440x1440"),
                 C("3840 x 1200", "3840x1200"), C("3840 x 1600", "3840x1600"), C("3840 x 2160", "3840x2160"), C("5120 x 1440", "5120x1440"),
                 C("5120 x 2160", "5120x2160"));
+            Add("hud_placement", "Ultrawide HUD", Kind.Choice, "centered",
+                "Experimental LarpCity radar layout. Applies on next launch at ultrawide resolutions.",
+                C("Centered","centered"), C("Screen edges","screen edges"), C("Custom","custom"));
+            Add("hud_scale", "Radar scale", Kind.Choice, "100%",
+                "Size of the lower-left radar on ultrawide displays.",
+                C("50%","50%"),C("75%","75%"),C("100%","100%"),C("125%","125%"),C("150%","150%"));
+            Add("hud_edge", "Custom - towards edge", Kind.Choice, "100%",
+                "Custom HUD only. 0% keeps the radar in the centered 16:9 area. 100% moves it to the left edge.",
+                C("0%","0%"),C("25%","25%"),C("50%","50%"),C("75%","75%"),C("100%","100%"));
+            Add("hud_bottom", "Custom - bottom margin", Kind.Choice, "0%",
+                "Custom HUD only. Raise the radar by a percentage of the screen height.",
+                C("0%","0%"),C("2%","2%"),C("4%","4%"),C("6%","6%"),C("8%","8%"),C("10%","10%"));
             Add("display_mode", "Display mode", Kind.Choice, "borderless",
                 "Borderless is a window the size of the screen: quick to alt-tab out of.",
                 C("Borderless", "borderless"), C("Fullscreen", "fullscreen"), C("Windowed", "windowed"));
@@ -138,6 +150,9 @@ namespace GameLauncher
                 "Render size while upscaling: native 1.0, ultra quality 0.77, quality 0.67, balanced 0.58, performance 0.5, ultra performance 0.33.",
                 G(), C("Native", "native"), C("Ultra quality", "ultra quality"), C("Quality", "quality"),
                 C("Balanced", "balanced"), C("Performance", "performance"), C("Ultra performance", "ultra performance"));
+            Add("title_taa", "Game TAA", Kind.Choice, "off",
+                "Temporal anti-aliasing smooths edges across frames. Available with Upscaler Off or Game preset. Applies on next launch.",
+                C("Off", "off"), C("On", "on"));
             Add("sharpening", "Sharpening", Kind.Choice, InGame, "How much the upscaled picture is sharpened.",
                 G(), C("Off", "off"), C("0.1"), C("0.2"), C("0.3"), C("0.4"), C("0.5"), C("0.6"), C("0.7"), C("0.8"), C("0.9"), C("1"));
             Add("frame_generation", "Frame generation", Kind.Choice, InGame,
@@ -412,7 +427,7 @@ namespace GameLauncher
 
         internal static string Configure21(System.Collections.Specialized.StringDictionary env, Func<string, string> get)
         {
-            var note = "Kestrel 3.1.0";
+            var note = "Kestrel 3.5.0";
             foreach (string key in new[] { "KESTREL_RT_SITES", "LARP_TEXTURE_AT_CACHE", "LARP_COPY_MEMO", "LARP_DESCRIPTOR_STRIPES" })
             {
                 env[key] = get(key.ToLowerInvariant()) == "0" ? "0" : "1";
@@ -907,11 +922,13 @@ namespace GameLauncher
         private void RefreshPlayButton()
         {
             if (_playButton == null) return;
-            bool running = _running != null;
+            bool reopen = _hiddenLoading != null;
+            bool running = _running != null && !reopen;
+            _playLabel.FontSize = reopen ? 14 : 20;
             _playButton.IsEnabled = !running;
             _playButton.Background = running ? (Brush)Pal.Panel : SunsetBrush();
             _playButton.Cursor = running ? Cursors.Arrow : Cursors.Hand;
-            _playLabel.Text = running ? (_buildingCache ? "BUILDING" : "RUNNING") : "PLAY";
+            _playLabel.Text = reopen ? "Show loading screen" : running ? (_buildingCache ? "BUILDING" : "RUNNING") : "PLAY";
             _playLabel.Foreground = running ? Pal.Muted : Pal.B("#150F25");
         }
 
@@ -953,8 +970,8 @@ namespace GameLauncher
             switch (tab)
             {
                 case "game": return new[] { "game_dir", "console" };
-                case "display": return new[] { "resolution", "display_mode", "fps", "desired_fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
-                case "graphics": return new[] { "upscaler", "upscaler_mode", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
+                case "display": return new[] { "resolution", "hud_placement", "hud_scale", "hud_edge", "hud_bottom", "display_mode", "fps", "desired_fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
+                case "graphics": return new[] { "upscaler", "upscaler_mode", "title_taa", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res", "weather_recovery",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
                 case "performance": return new[] { "kestrel_rt_sites", "larp_texture_at_cache", "larp_copy_memo", "larp_descriptor_stripes",
@@ -1522,6 +1539,10 @@ namespace GameLauncher
                 default: control = Selector(o); break;
             }
             bool fixedScale = Get("upscaler") == "off" || Get("upscaler") == "game";
+            if (o.Key == "title_taa" && !fixedScale) {
+                control = new TextBlock { Text = "Requires Off or Game preset", Foreground = Pal.Muted,
+                    VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            }
             if (o.Key == "upscaler_mode" && fixedScale) {
                 control = new TextBlock { Text = Get("upscaler") == "off" ? "Native · 100%" : "Game · 67%",
                     Foreground = Pal.Muted, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
@@ -2143,19 +2164,19 @@ namespace GameLauncher
 
         private static readonly string[][] NoScaling = BaseSettings.Select(pair =>
             new[] { pair[0], pair[0] == "upscaler" || pair[0] == "frame_generation" ? "off" :
-                pair[0] == "hudless_fg" ? "0" : pair[0] == "upscaler_mode" ? "native" : pair[1] }).ToArray();
+                pair[0] == "hudless_fg" ? "0" : pair[0] == "upscaler_mode" ? "native" : pair[1] }).Concat(new[] { new[] { "title_taa", "off" } }).ToArray();
 
         // Keep display, controls and shader preparation choices. Clear saved
         // graphics overrides as well as launcher flags from earlier presets.
         private static string[][] GameProfile(bool native)
         {
             var pairs = new List<string[]>();
-            pairs.Add(new[] { "upscaler_mode", native ? "native" : Opts.InGame });
+            pairs.Add(new[] { "upscaler_mode", native ? "balanced" : Opts.InGame });
             foreach (string key in "sharpening texture_detail exposure frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
-                pairs.Add(new[] { key, Opts.InGame });
+                pairs.Add(new[] { key, native && key == "sharpening" ? "1" : Opts.InGame });
             foreach (var m in GameSettingMap) pairs.Add(new[] { m[0], Opts.InGame });
             pairs.AddRange(new[] {
-                new[] { "upscaler", native ? "off" : "game" }, new[] { "hudless_fg", "0" },
+                new[] { "upscaler", native ? "fsr" : "game" }, new[] { "hudless_fg", "0" },
                 new[] { "frame_generation", "off" }, new[] { "neural", "off" },
                 new[] { "allow_rt", "1" }, new[] { "light_rt", "0" },
                 new[] { "high_fps_detail", "0" }, new[] { "stream_budget", "default" }
@@ -2179,7 +2200,10 @@ namespace GameLauncher
                     if (quality && Regex.IsMatch(line, @"^[a-zA-Z0-9_]+\s*=")) keys.Add(line.Split('=')[0].Trim());
                 }
             }
-            return keys.Select(k => new[] { k, k == "upscaler" || k == "frame_generation" ? "off" : native && k == "upscaler_mode" ? "native" : "default" }).ToArray();
+            return keys.Select(k => new[] { k,
+                k == "upscaler" ? (native ? "fsr" : "off") :
+                k == "frame_generation" ? "off" :
+                native && k == "upscaler_mode" ? "balanced" : native && k == "upscaler_sharpening" ? "1" : "default" }).ToArray();
         }
 
         private bool GameApplied(bool native)
@@ -2348,7 +2372,7 @@ namespace GameLauncher
             game["desired_fps"] = "60";
             game["directional_shadow_quality"] = "low";
             game["upscaler"] = "fsr";
-            game["upscaler_mode"] = "native";
+            game["upscaler_mode"] = "native"; game["upscaler_sharpening"] = "default";
             game["frame_generation"] = "off";
             game["frame_generator"] = "mvfg";
             return game.Select(p => new[] { p.Key, p.Value }).ToArray();
@@ -2771,7 +2795,7 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = recommended ? "Recommended active. FSR Native · FG Off · lighter shadows." : gameNative ? "Game graphics at 1:1, AA and frame generation off." :
+                Text = recommended ? "Recommended active. FSR Native · FG Off · lighter shadows." : gameNative ? "Kestrel Preset active. FSR Balanced · Sharpening 1 · FG Off." :
                     gameOn ? "Game graphics at 67% scale with frame generation off." :
                     nativeOn ? "Full resolution. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
@@ -2789,7 +2813,7 @@ namespace GameLauncher
 
             var btns = new WrapPanel { Width = 530, VerticalAlignment = VerticalAlignment.Center };
             btns.Children.Add(PresetPill("Recommended", recommended, delegate { ApplyRecommended(); }));
-            btns.Children.Add(PresetPill("Game Default · Native", gameNative, delegate { ApplyGameProfile(true); }));
+            btns.Children.Add(PresetPill("Kestrel Preset", gameNative, delegate { ApplyGameProfile(true); }));
             btns.Children.Add(PresetPill("High FPS", fpsOn, delegate { ApplyHighFps(); }));
             btns.Children.Add(PresetPill("Game Default", gameOn, delegate { ApplyGameProfile(false); }));
             btns.Children.Add(PresetPill("Tinker in-game", tinkerOn, delegate { ApplyTinkerInGame(); }));
@@ -2800,11 +2824,11 @@ namespace GameLauncher
             outer.Children.Add(g);
 
             outer.Children.Add(new TextBlock {
-                Text = "Pick a preset, then adjust resolution, frame generation and upscaling to taste.\nFor a crisp image, we recommend native display resolution, FG Off and AMD FSR on Native. For more FPS, try Quality or a lower resolution.",
+                Text = "Pick a preset, then adjust resolution, frame generation and upscaling to taste.\nKestrel Preset uses FSR Balanced with sharpening 1 and frame generation off. Choose Native under Upscaler quality for full resolution.",
                 TextWrapping = TextWrapping.Wrap, Foreground = Pal.Text, FontSize = 12.5, Margin = new Thickness(0, 6, 6, 0)
             });
             outer.Children.Add(new TextBlock {
-                Text = "GTA’s TAA is off. We think the game looks good without it. FSR Native adds its own anti-aliasing. Choose Upscaler Off · 1:1 to skip both.",
+                Text = "Game TAA is optional with Upscaler Off or Game preset. FSR Native uses its own anti-aliasing.",
                 TextWrapping = TextWrapping.Wrap, Foreground = Pal.Muted, FontSize = 12, Margin = new Thickness(0, 4, 6, 0)
             });
             if (!easy) AddPresetSaveControls(outer, customNames, activeCustom);
@@ -3189,12 +3213,15 @@ namespace GameLauncher
             rows.Children.Add(PresetSwitcherBar(easy));
             if (easy) {
                 rows.Children.Add(SettingRow(Opts.Get("resolution"), true));
-                foreach (string key in new[] { "frame_generation", "upscaler", "upscaler_mode" })
+                foreach (string key in new[] { "hud_placement", "hud_scale", "hud_edge", "hud_bottom" })
+                    rows.Children.Add(SettingRow(Opts.Get(key), key == "hud_placement"));
+                foreach (string key in new[] { "frame_generation", "upscaler", "upscaler_mode", "title_taa" })
                     rows.Children.Add(SettingRow(Opts.Get(key), false));
                 if (!GameFolderOk()) {
                     rows.Children.Add(SettingRow(Opts.Get("game_dir"), true));
                     rows.Children.Add(FolderCheck());
                 }
+                rows.Children.Add(SavefilesCard());
             } else {
                 foreach (var t in Tabs) {
                     rows.Children.Add(GroupHeading(t[1]));
@@ -3518,6 +3545,10 @@ namespace GameLauncher
             preNote += PerformanceRules.Configure21(env, Get);
             preNote += PerformanceRules.Prepare(env, preloadOnly);
             bool wideOutput = ConfigureAspect(env, res);
+            env["LARP_HUD_PLACEMENT"] = wideOutput ? Get("hud_placement") : "centered";
+            env["LARP_HUD_SCALE"] = wideOutput ? Get("hud_scale") : "100%";
+            env["KESTREL_HUD_EDGE"] = Get("hud_edge");
+            env["KESTREL_HUD_BOTTOM"] = Get("hud_bottom");
             env["KESTREL_CAPTURE_DEFAULTS"] = "1";
             env["LARP_SKIP_INTRO"] = "1";
             ConfigureRendering(env);
@@ -3537,8 +3568,8 @@ namespace GameLauncher
                 psi.EnvironmentVariables.Remove("KESTREL_STARTUP_HWND");
                 if (!preloadOnly) psi.EnvironmentVariables["KESTREL_STARTUP_HWND"] = new WindowInteropHelper(this).Handle.ToInt64().ToString();
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                proc.OutputDataReceived += (s, e) => AppendLogLine(e.Data);
-                proc.ErrorDataReceived += (s, e) => AppendLogLine(e.Data);
+                proc.OutputDataReceived += (s, e) => AppendLogLine(proc, e.Data);
+                proc.ErrorDataReceived += (s, e) => AppendLogLine(proc, e.Data);
                 proc.Exited += delegate
                 {
                     int code = -1;
@@ -3546,6 +3577,7 @@ namespace GameLauncher
                     Dispatcher.BeginInvoke(new Action(() =>
                     {
                         if(_loading!=null)_loading.Close();
+                        if(_hiddenLoading!=null)_hiddenLoading.Close();
                         _running = null;
                         if (!_buildingCache) {
                             LoadGraphicsDefaults();
@@ -3559,11 +3591,13 @@ namespace GameLauncher
                         _buildingCache = false;
                         string status = !wasBuilding ? "Game closed" : code == 0 ? "Shader cache built"
                             : code == 2 ? "Shader cache partially built" : "Shader cache build failed";
+                        if (code == 32) status = "Pipeline memory exhausted. Close other GPU apps before retrying.";
                         LaunchStatus(status + " (code " + code + ")", code == 0 ? (Brush)Pal.Green : Pal.Amber, code != 0);
                         RefreshPlayButton();
                     }));
                 };
                 proc.Start();
+                if (!preloadOnly) AppendLogLine(proc, SetGamePriority(proc));
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 _running = proc; if(!preloadOnly)StartArtwork(proc, wideOutput); UpdatePlayback();
@@ -3590,19 +3624,38 @@ namespace GameLauncher
             MessageBox.Show(this, text, Brand.Name, MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
-        private void AppendLogLine(string line)
+        private static string SetGamePriority(Process game)
+        {
+            try
+            {
+                game.PriorityClass = ProcessPriorityClass.High;
+                game.Refresh();
+                return "Kestrel game priority = " + game.PriorityClass;
+            }
+            catch (Exception e) // Priority is best effort. Never interrupt a successful launch.
+            {
+                return "Kestrel could not confirm High game priority. " + e.Message;
+            }
+        }
+
+        private void AppendLogLine(Process source, string line)
         {
             if (line == null) return;
             try
             {
-                lock (_logLock) File.AppendAllText(_logFile, line + Environment.NewLine, new UTF8Encoding(false));
+                // Disk logging must never decide whether the player can see the game.
+                try { lock (_logLock) File.AppendAllText(_logFile, line + Environment.NewLine, new UTF8Encoding(false)); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
                 string trimmed = line.Trim();
                 if (trimmed.Length == 0) return;
                 // Drop the console's colour codes.
                 string plain = System.Text.RegularExpressions.Regex.Replace(trimmed, @"\x1b\[[0-9;]*m", "");
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    if(_loading!=null)_loading.Observe(plain); _logTailText = plain;
+                    if(source != _running)return;
+                    var startup=_loading??_hiddenLoading;
+                    if(startup!=null)startup.Observe(plain); _logTailText = plain;
                     if (_logTail != null) _logTail.Text = plain;
                     const string prefix="kestrel preload: ";
                     int pos=_buildingCache?plain.IndexOf(prefix,StringComparison.Ordinal):-1;
@@ -4127,6 +4180,8 @@ namespace GameLauncher
                 env["LARP_UPSCALER_SCALE"] = UpscalerScaleValue(quality);
             ConfigureSuperResolution(env, Get("upscaler"), quality);
             ConfigureNative(env, Get("upscaler"));
+            if ((Get("upscaler") == "off" || Get("upscaler") == "game") && Get("title_taa") == "on")
+                env["KESTREL_TITLE_TAA"] = "2";
             string count = Get("frame_generation");
             bool off = count == "off" || Get("upscaler") == "off" || Get("upscaler") == "game";
             env.Remove("LARP_FRAME_GENERATOR");

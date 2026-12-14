@@ -590,6 +590,13 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// Records the result (the first one wins), wakes waiters and queues the
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    let Some(active) = call(block) else { return };
+    complete_call(active, block, result, required_size);
+}
+
+// A late completion after cancellation must never complete a different
+// operation reusing the same block. Retain the original call and its done lock.
+fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     extern "system" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
@@ -597,7 +604,6 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
             routine(block);
         }
     }
-    let Some(call) = call(block) else { return };
     if result == E_PENDING {
         return;
     }
@@ -696,6 +702,26 @@ pub fn XAsyncGetResult(
         unsafe { used.write(size) };
     }
     release(block);
+    hr
+}
+
+/// Status-only durable work. The worker owns its input, never a borrowed update.
+pub(super) fn pending_save(block: *mut AsyncBlock, identity: *const c_void,
+    work: impl FnOnce() -> HRESULT + Send + 'static) -> HRESULT {
+    extern "system" fn provider(_: u32, _: *const ProviderData) -> HRESULT { S_OK }
+    let hr = XAsyncBegin(block, std::ptr::null_mut(), identity, std::ptr::null(), Some(provider));
+    if hr < 0 { return hr; }
+    let Some(active) = call(block) else { return hr };
+    let address = block as usize;
+    let original = active.clone();
+    if std::thread::Builder::new().name("Kestrel save".into()).spawn(move || {
+        if *lock(&original.done) { return; }
+        super::placement::title_thread();
+        let result = work();
+        complete_call(original, address as *mut AsyncBlock, result, 0);
+    }).is_err() {
+        complete_call(active,block,E_ABORT,0);
+    }
     hr
 }
 

@@ -12,7 +12,21 @@ using System.Windows.Threading;
 
 namespace GameLauncher {
  public partial class LauncherWindow {
-    StartupArt _loading;
+    StartupArt _loading, _hiddenLoading;
+    void ReopenArtwork(){
+        var art=_hiddenLoading;
+        if(art==null||_loading!=null)return;
+        if(_running==null||_running.HasExited||art.Expired){art.Close();return;}
+        _hiddenLoading=null;
+        art.Ended-=ClearHiddenArtwork;
+        AttachArtwork(_running,art);
+        UpdatePlayback();
+        RefreshPlayButton();
+    }
+    void ClearHiddenArtwork(){
+        _hiddenLoading=null;
+        RefreshPlayButton();
+    }
     bool _restoreAfterPlay, _restoreMaximized;
     static bool Wide(string resolution){
         var m=Regex.Match(resolution??"",@"^(\d{3,5})\s*[x×]\s*(\d{3,5})$",RegexOptions.IgnoreCase);
@@ -51,6 +65,10 @@ namespace GameLauncher {
         }catch(InvalidOperationException){}
     }
     void StartArtwork(Process proc, bool wideOutput){
+        try{AttachArtwork(proc,new StartupArt(wideOutput,proc.Id));}
+        catch(Exception){if(_loading!=null)_loading.Close();}
+    }
+    void AttachArtwork(Process proc,StartupArt art){
         // Keep the WebView attached to the same HWND throughout Play.
         var shell=(Grid)Content;
         var side=(DockPanel)_radio.Parent;
@@ -60,7 +78,7 @@ namespace GameLauncher {
         var bounds=maximized?RestoreBounds:new Rect(Left,Top,Width,Height);
         var hwnd=new System.Windows.Interop.WindowInteropHelper(this).Handle;
         try {
-            var art=new StartupArt(wideOutput,proc.Id);
+            art.Hidden=false;
             var home=(DockPanel)_musicControls.Parent;
             var controls=new Viewbox{StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Left};
             var strip=new Border{Child=controls,Height=56,VerticalAlignment=VerticalAlignment.Bottom,
@@ -74,17 +92,29 @@ namespace GameLauncher {
                 }));
             };
             _loading=art;
+            System.Windows.Input.KeyEventHandler showGame=(sender,e)=>{
+                if(e.Key==System.Windows.Input.Key.Escape){e.Handled=true;art.ShowGame();}
+            };
+            PreviewKeyDown+=showGame;
             art.Ended+=delegate{
+                PreviewKeyDown-=showGame;
+                art.Actions.Children.Remove(strip);
+                if(art.Hidden&&_running==proc&&!proc.HasExited){
+                    _hiddenLoading=art;
+                    art.Ended+=ClearHiddenArtwork;
+                }else if(art.Hidden)art.Close();
                 RemoveProp(hwnd,"Kestrel.AutoPlayer");
+                Topmost=false;
+                FocusLoadingGame(art);
                 controls.Child=null;
                 if(_musicControls.Parent==null)home.Children.Insert(0,_musicControls);
                 _loading=null;
                 ArrangeShell();
-                Topmost=false;
                 if(_running!=null&&!proc.HasExited){
                     _restoreAfterPlay=true;_restoreMaximized=maximized;
                     WindowState=WindowState.Minimized;
                 }
+                shell.Children.Remove(art.Actions);
                 shell.Children.Remove(art);
                 buttons.Visibility=main.Visibility=Visibility.Visible;
                 foreach(UIElement item in side.Children)item.Visibility=Visibility.Visible;
@@ -93,6 +123,7 @@ namespace GameLauncher {
                 Left=bounds.Left;Top=bounds.Top;Width=bounds.Width;Height=bounds.Height;
                 if(maximized && WindowState!=WindowState.Minimized)WindowState=WindowState.Maximized;
                 UpdateLimits();
+                RefreshPlayButton();
                 UpdatePlayback();
             };
             MinWidth=MinHeight=0;
@@ -101,7 +132,9 @@ namespace GameLauncher {
             if(maximized)WindowState=WindowState.Normal;
             home.Children.Remove(_musicControls);
             controls.Child=_musicControls;
-            art.Children.Add(strip);
+            art.Actions.Children.Add(strip);
+            // The scroll viewer consumes clicks even when its content is collapsed.
+            shell.Children.Add(art.Actions);
             shell.Children.Insert(0,art);
             buttons.Visibility=main.Visibility=Visibility.Collapsed;
             foreach(UIElement item in side.Children)if(item!=_radio)item.Visibility=Visibility.Collapsed;
@@ -113,7 +146,17 @@ namespace GameLauncher {
         }catch(Exception){if(_loading!=null)_loading.Close();}
     }
     internal sealed class StartupArt:Grid {
+        internal readonly Grid Actions=new Grid();
         public event Action Ended;
+        internal bool Hidden;
+        internal bool Expired {get{return _ending||_clock.Elapsed.TotalSeconds>=_revealAt;}}
+        internal void ShowGame(){
+            if(Hidden)return;
+            if(Expired){Close();return;}
+            // Retain the current progress and the original safety deadline while detached.
+            Hidden=true;
+            var detach=Ended;Ended=null;if(detach!=null)detach();
+        }
         public void Close(){
             _ending=true;_timer.Stop();_clock.Stop();
             _picture.Source=null;_fade.Source=null;
@@ -141,17 +184,20 @@ namespace GameLauncher {
             _picture.Source=Scene(_pictures[0]);grid.Children.Add(_picture);grid.Children.Add(_fade);
             grid.Children.Add(new Border{VerticalAlignment=VerticalAlignment.Bottom,Height=195,Background=new LinearGradientBrush(Pal.Col("#00060917"),Pal.Col("#EE060914"),90)});
             var footer=new DockPanel{Margin=new Thickness(52,0,52,84),VerticalAlignment=VerticalAlignment.Bottom};
-            var skip=new TextBlock{Text="Show game  ›",Foreground=Pal.Text,FontSize=15,VerticalAlignment=VerticalAlignment.Center,Cursor=System.Windows.Input.Cursors.Hand,Padding=new Thickness(14)};
-            skip.MouseLeftButtonUp+=delegate{Close();};DockPanel.SetDock(skip,Dock.Right);footer.Children.Add(skip);
+            var skip=new Button{Name="ShowGameButton",Content="Show game  ›",Foreground=Pal.Text,
+                Background=Pal.B("#D00B071A"),BorderBrush=Pal.Line,FontSize=15,
+                VerticalAlignment=VerticalAlignment.Center,Cursor=System.Windows.Input.Cursors.Hand,Padding=new Thickness(16,12,16,12)};
+            skip.Click+=delegate{ShowGame();};DockPanel.SetDock(skip,Dock.Right);footer.Children.Add(skip);
             var col=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
             _caption.Text="Starting game";col.Children.Add(_caption);
             col.Children.Add(new Border{Width=78,Height=3,HorizontalAlignment=HorizontalAlignment.Left,Background=SunsetBrush(),Margin=new Thickness(0,10,0,0)});
-            footer.Children.Add(col);grid.Children.Add(footer);
-            KeyDown+=(s,e)=>{if(e.Key==System.Windows.Input.Key.Escape)Finish();};
-            Loaded+=delegate{_clock.Start();_timer.Start();};
+            footer.Children.Add(col);Actions.Children.Add(footer);
+            Loaded+=delegate{if(!_ending){_clock.Start();_timer.Start();}};
 
             _timer.Tick+=delegate{
                 double t=_clock.Elapsed.TotalSeconds;
+                if(t>=_revealAt){Close();return;}
+                if(_ending||Hidden)return;
                 uint front;GetWindowThreadProcessId(GetForegroundWindow(),out front);
                 // Keep the session and its Player permission alive across Alt+Tab.
                 var window=Window.GetWindow(this);
@@ -178,6 +224,15 @@ namespace GameLauncher {
         }
         bool _starting;
         double _focusAfter;
+        // Only uncover the underlying game. Never release its pipeline gate or send input.
+        // Allow slow first runs while the compiler is still reporting progress.
+        double _revealAt=180;
+        int _stage;
+        void Advance(int stage,double seconds){
+            if(stage<=_stage)return;
+            _stage=stage;
+            _revealAt=_clock.Elapsed.TotalSeconds+seconds;
+        }
         static bool MouseFree(){
             return System.Windows.Input.Mouse.LeftButton==System.Windows.Input.MouseButtonState.Released;
         }
@@ -191,22 +246,30 @@ namespace GameLauncher {
             if(Ready(line)||line.Contains(" ERROR ")||line.Contains("panicked at")||
                 line.Contains("frame_game_state_ingame_tick_q")&&line.Contains(" WARN ")||
                 line.Contains("frame_render_phases_create")&&line.Contains(" WARN ")){Finish();return;}
-            if(line.Contains("the title gets its input")||line.Contains("pipelines: no thread for their progress")){
+            if(_stage==0&&(line.Contains("the title gets its input")||line.Contains("pipelines: no thread for their progress"))){
+                Advance(1,45);
                 _caption.Text="Starting Player    ·    Show game to choose an account";
                 _starting=true;
             }
             if(line.Contains("kestrel startup: manual Player confirmation")){
-                _starting=false;_caption.Text="Press ✕ / A for Player    ·    Show game to choose an account";
+                Close();return;
             }
             if(line.Contains("kestrel startup: confirming Player")||line.Contains("the title's render phases are built")){
+                if(line.Contains("the title's render phases are built"))Advance(3,45);
+                else Advance(2,120);
                 _starting=false;_caption.Text="Loading the world";
             }
             const string prefix="kestrel preload: ";
             int pos=line.IndexOf(prefix,StringComparison.Ordinal);
-            if(pos>=0)_caption.Text=line.Substring(pos+prefix.Length).Trim();
+            if(pos>=0&&_stage==0){
+                _revealAt=_clock.Elapsed.TotalSeconds+180;
+                _caption.Text=line.Substring(pos+prefix.Length).Trim();
+            }
         }
         void Finish(){
-            if(_ending)return;_ending=true;_timer.Stop();
+            if(Hidden){Close();return;}
+            if(_ending)return;_ending=true;
+            _revealAt=_clock.Elapsed.TotalSeconds+1;
             var outFade=new System.Windows.Media.Animation.DoubleAnimation(1,0,TimeSpan.FromMilliseconds(350));
             outFade.Completed+=delegate{Close();};
             BeginAnimation(OpacityProperty,outFade);

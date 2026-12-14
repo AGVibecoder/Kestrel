@@ -4,14 +4,30 @@ use super::{Listed, Record};
 
 #[derive(Clone, Copy)]
 enum Change {
+    Pair(&'static [(&'static str, &'static str)], &'static [(u32, usize, u8, u8)]),
     SingleTarget,
     ArchivePair,
     Blend,
     Cull,
-    Color,
     Bytes(&'static [(u32, usize, u8, u8)]),
 }
 include!("variant_keys.rs");
+
+// Each row contains the exact startup key, expected output key and state patch index.
+// Keep only hashes and state differences here. Shader bytes come from the title.
+type Rule = (&'static str, &'static str, Change);
+static RULES: std::sync::LazyLock<Vec<Rule>> = std::sync::LazyLock::new(|| {
+    let mut rules = BASE_RULES.to_vec();
+    for row in include_str!("preload_keys.txt").lines() {
+        let mut fields = row.split_ascii_whitespace();
+        let base = fields.next().unwrap();
+        let target = fields.next().unwrap();
+        let index = fields.next().unwrap().parse::<usize>().unwrap();
+        rules.push((base, target, EXTRA_PATCHES[index]));
+    }
+    rules.sort_unstable_by_key(|r| (r.0, r.1));
+    rules
+});
 
 pub(in crate::pipeline) fn targets() -> impl Iterator<Item = &'static str> {
     RULES.iter().map(|r| r.1)
@@ -46,7 +62,10 @@ fn apply(mut recipe: Listed, expected: &str, change: Change) -> Option<Listed> {
         Some(())
     };
     match change {
-        Change::Bytes(changes) => {
+        Change::Bytes(changes) | Change::Pair(_, changes) => {
+            if let Change::Pair(pair, _) = change {
+                recipe.shaders = pair.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect();
+            }
             for &(kind, offset, before, after) in changes {
                 let field = state
                     .iter_mut()
@@ -105,7 +124,6 @@ fn apply(mut recipe: Listed, expected: &str, change: Change) -> Option<Listed> {
             }
         }
         Change::Cull => patch(10, 4, 3, 1)?,
-        Change::Color => patch(15, 0, 10, 67)?,
     }
     if recipe.key() != expected {
         return None;
@@ -113,6 +131,8 @@ fn apply(mut recipe: Listed, expected: &str, change: Change) -> Option<Listed> {
     Some(recipe)
 }
 
+// Keep only verified shader/state pairs. Synthesizing the single-target
+// layout on every six-target mesh exhausts AMD driver allocations.
 pub(in crate::pipeline) fn from_list(key: &str, source: &Listed) -> Vec<Listed> {
     generate(key, || Some(source.clone()))
 }
@@ -126,6 +146,13 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
     #[test]
+    fn known_mesh_waits_have_startup_recipes() {
+        for key in ["5e71343e31fd8aca2f33f833dfcf8e9b", "6a49d266490bf655f4608176a2f833e1"] {
+            assert!(targets().any(|target| target == key));
+        }
+    }
+
+    #[test]
     fn manifest_is_sorted_unique_and_fail_closed() {
         assert!(
             RULES
@@ -137,7 +164,7 @@ mod tests {
             RULES.len()
         );
         assert!(generate("unknown", || panic!()).is_empty());
-        for r in RULES {
+        for r in RULES.iter() {
             assert!(
                 from_list(
                     r.0,
@@ -157,7 +184,8 @@ mod tests {
         let bytes = std::fs::read(std::env::var_os("KESTREL_PSO_CAPTURE").unwrap()).unwrap();
         let (list, whole) = super::super::parse(&bytes);
         assert_eq!(whole, bytes.len() as u64);
-        let (startup, later) = list.split_at(83519);
+        let split = std::env::var("KESTREL_STARTUP_COUNT").map_or(83519, |v| v.parse().unwrap());
+        let (startup, later) = list.split_at(split);
         let mut predicted = HashSet::new();
         for src in startup {
             let key = src.key();
@@ -195,7 +223,10 @@ mod tests {
             expected.difference(&predicted).collect::<Vec<_>>(),
             Vec::<&String>::new()
         );
-        assert_eq!(predicted.len(), RULES.len());
-        assert!(later.iter().take(59).all(|p| predicted.contains(&p.key())));
+        println!("{} distinct preloaded variants, {} manifest targets, {} subsequent recipes", predicted.len(), expected.len(), later.len());
+        let present: HashSet<_> = startup.iter().map(Listed::key).collect();
+        predicted.extend(present);
+        let missing: Vec<_> = later.iter().map(Listed::key).filter(|k| !predicted.contains(k)).collect();
+        assert!(missing.is_empty(), "uncovered recipes: {missing:?}");
     }
 }

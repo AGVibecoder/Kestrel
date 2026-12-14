@@ -54,7 +54,7 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Keeps compiled pipelines and the lists of the title's creations in
 /// `dir` from now on.
 pub fn use_pipeline_cache(dir: PathBuf) {
-    let _ = DIR.set(dir);
+    if DIR.set(dir).is_ok() { super::created::prime_keys(DIR.get().unwrap()); }
 }
 
 /// The folder they are kept in, if any.

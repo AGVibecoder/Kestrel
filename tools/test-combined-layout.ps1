@@ -38,6 +38,13 @@ foreach($show in $true,$false){
   Measure-Layout (944+$side) 576
   $scroll=Read-Control '_setupScroll'
   if(!$scroll -or $scroll.ViewportHeight -lt 200 -or $scroll.ScrollableWidth -gt 0){throw 'Setup clipped'}
+  $cards=@($scroll.Content.Children | Where-Object { $_ -is [Windows.Controls.Border] -and
+    [Windows.Markup.XamlWriter]::Save($_) -match 'Transfer savefiles from another build' })
+  $markup=[Windows.Markup.XamlWriter]::Save($scroll.Content)
+  foreach($label in 'Ultrawide HUD','Radar scale','Custom - towards edge','Custom - bottom margin'){
+   if([regex]::Matches($markup,('Text="'+[regex]::Escape($label)+'"')).Count -ne 1){throw "Missing or duplicate $label in setup mode $i"}
+  }
+  if($cards.Count -ne 1){throw "Expected one transfer card in setup mode $i"}
   if($Capture -and !$show) {
     if($PreviewProfile){
       $settings['game_dir']=(Get-Content (Join-Path $PreviewProfile 'game-dir.txt') -First 1)

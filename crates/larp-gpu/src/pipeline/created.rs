@@ -472,6 +472,11 @@ fn read_used(dir: &Path) -> HashSet<String> {
 }
 
 /// The keys of the pipelines a draw or dispatch of some run asked for.
+pub(super) fn prime_keys(dir: &Path) {
+    let mut keys = USED.lock().unwrap_or_else(|e| e.into_inner());
+    keys.get_or_insert_with(|| (read_used(dir), Vec::new()));
+}
+
 pub(crate) fn used() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else {
         return HashSet::new();
@@ -496,7 +501,8 @@ pub(crate) fn note_used(key: &str) {
     let Some(dir) = super::blobs::dir() else { return };
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     let (known, fresh) = used.get_or_insert_with(|| (read_used(dir), Vec::new()));
-    if known.insert(key.to_owned()) {
+    if !known.contains(key) {
+        known.insert(key.to_owned());
         fresh.push(key.to_owned());
     }
 }

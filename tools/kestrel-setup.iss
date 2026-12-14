@@ -5,7 +5,7 @@
 #ifdef LocalGraphics
 #define Product "Kestrel Graphics Local"
 #else
-#define Product "Kestrel 3.1"
+#define Product "Kestrel 3.5"
 #endif
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"

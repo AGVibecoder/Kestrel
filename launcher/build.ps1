@@ -20,7 +20,7 @@ using System.Reflection;
 [assembly: AssemblyFileVersion("$Version")]
 "@ | Set-Content out\AssemblyInfo.cs -Encoding UTF8
 $refs += @(Get-ChildItem Scenes -File | ForEach-Object { "/resource:$($_.FullName),scene.$($_.Name)" })
-& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /win32icon:launcher.ico /resource:logo.png,logo.png /out:"out\Kestrel Launcher.exe" $refs Launcher.cs BuildLibrary.cs Coast.cs Radio.cs StartupArt.cs BuildRecycle.cs out\AssemblyInfo.cs
+& "$fw\csc.exe" /nologo /target:winexe /platform:x64 /win32icon:launcher.ico /resource:logo.png,logo.png /out:"out\Kestrel Launcher.exe" $refs Launcher.cs BuildLibrary.cs BuildUpdates.cs Coast.cs Radio.cs StartupArt.cs BuildRecycle.cs out\AssemblyInfo.cs
 "launcher build exit $LASTEXITCODE"
 exit $LASTEXITCODE
 

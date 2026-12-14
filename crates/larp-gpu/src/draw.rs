@@ -369,6 +369,8 @@ pub(crate) struct State {
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
+    hud_scissors: Vec<RECT>,
+    hud_radar_group: u8,
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
@@ -515,7 +517,7 @@ struct EntryCache {
     heap_key: usize,
     moved: u64,
     epoch: u32,
-    next_way: u8,
+    victim: [u64; ENTRY_CACHE_SETS / 64],
     slots: Option<Box<[EntryCacheSlot; ENTRY_CACHE_SLOTS]>>,
 }
 
@@ -569,7 +571,7 @@ impl EntryCache {
     /// bytes by their place. With `read`, an entry whose work is owed (or
     /// whose counts moved) is not found: the walk does its work again.
     #[inline]
-    fn lookup(&self, record: [u64; 4], kind: u8, now: Counts, read: bool) -> Option<(Entry, bool)> {
+    fn lookup(&mut self, record: [u64; 4], kind: u8, now: Counts, read: bool) -> Option<(Entry, bool)> {
         let slots = self.slots.as_deref()?;
         let base = Self::hash_set(record, kind) * 2;
         for w in 0..2 {
@@ -595,6 +597,11 @@ impl EntryCache {
                     3 => Own::Place,
                     _ => Own::None,
                 };
+                // Protect the most recently resolved texture or buffer within this set.
+                let set = base / 2;
+                let bit = 1u64 << (set % 64);
+                let victims = &mut self.victim[set / 64];
+                if w == 0 { *victims |= bit; } else { *victims &= !bit; }
                 let was_bytes = (s.flags & 1) != 0;
                 return Some((Entry { word: s.word, owed: !still_ready, lasts, own }, was_bytes));
             }
@@ -616,9 +623,12 @@ impl EntryCache {
         } else if slots[base + 1].epoch != epoch {
             1
         } else {
-            self.next_way ^= 1;
-            self.next_way as usize
+            let set = base / 2;
+            ((self.victim[set / 64] >> (set % 64)) & 1) as usize
         };
+        let set = base / 2;
+        let bit = 1u64 << (set % 64);
+        if way == 0 { self.victim[set / 64] |= bit; } else { self.victim[set / 64] &= !bit; }
         slots[base + way] = EntryCacheSlot {
             record,
             epoch,
@@ -1750,6 +1760,7 @@ pub(crate) fn input_report(frames: f64) {
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_SNAPSHOT_HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -1808,6 +1819,10 @@ pub(crate) struct Picks {
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
     spans: crate::host::FastMap<usize, Span>,
+    // Immutable ranges only. The contents of each shadow must still be
+    // refreshed per list, even if its descriptor has not changed.
+    snapshot: Option<std::sync::Arc<Vec<HeapRange>>>,
+    ranges_changed: bool,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1821,13 +1836,54 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+type HeapRange = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+enum RangeList {
+    Local(Vec<HeapRange>),
+    Shared(std::sync::Arc<Vec<HeapRange>>),
+}
+
+impl RangeList {
+    fn as_slice(&self) -> &[HeapRange] {
+        match self {
+            Self::Local(v) => v,
+            Self::Shared(v) => v,
+        }
+    }
+}
+
 impl Picks {
+    fn ranges(&mut self, enabled: bool) -> RangeList {
+        if std::mem::take(&mut self.ranges_changed) || !enabled {
+            RangeList::Local(self.collect_ranges())
+        } else {
+            RangeList::Shared(self.snapshot())
+        }
+    }
+
+    fn collect_ranges(&self) -> Vec<HeapRange> {
+        self.spans.values()
+            .filter_map(|s| Some((s.shadow.clone(), *s.from.keys().next()?, *s.to.keys().next_back()?)))
+            .collect()
+    }
+
+    fn snapshot(&mut self) -> std::sync::Arc<Vec<HeapRange>> {
+        if let Some(ranges) = &self.snapshot {
+            return ranges.clone();
+        }
+        let ranges = std::sync::Arc::new(self.collect_ranges());
+        self.snapshot = Some(ranges.clone());
+        ranges
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
         if let Some((shadow, from, to)) = &was.copy {
+            self.snapshot = None;
+            self.ranges_changed = true;
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
@@ -1878,6 +1934,8 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
+            self.snapshot = None;
+            self.ranges_changed = true;
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
                 from: Default::default(),
@@ -1912,14 +1970,15 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    ranges.dedup_by(|next, previous| {
+        if next.0 <= previous.1 {
+            previous.1 = previous.1.max(next.1);
+            true
+        } else {
+            false
         }
-    }
-    out
+    });
+    ranges
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
@@ -2245,6 +2304,7 @@ impl State {
             target_views,
             depth_view,
             viewports,
+            hud_scissors, hud_radar_group,
             scissors,
             blend,
             stencil,
@@ -2294,6 +2354,8 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        hud_scissors.clear();
+        *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -4037,13 +4099,13 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *CACHE.get_or_init(|| std::env::var("KESTREL_HEAP_SNAPSHOT").as_deref() != Ok("0"));
+        let hit = enabled && picks.snapshot.is_some();
+        let ranges = picks.ranges(enabled);
+        let spans = ranges.as_slice();
+        HEAP_SNAPSHOT_HITS.fetch_add(u64::from(hit), Ordering::Relaxed);
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4054,7 +4116,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4079,6 +4141,7 @@ impl State {
         let seen = LOGGED.load(Ordering::Relaxed);
         if u64::from(views) > seen + seen / 2 {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
+            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
             tracing::debug!(
                 slots = slots.len(),
                 views,
@@ -6701,7 +6764,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            let frontend = if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None };
+            let hud = self.hud_viewport();
+            let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+            if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -6710,6 +6775,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6752,6 +6818,63 @@ impl State {
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
     fn completes_rects(&self) -> bool {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    }
+
+    // LarpCity AMD 1.3.1, commit 87f90178. See CREDITS.md.
+    fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
+        scissors(list, &self.hud_scissors);
+    }
+
+    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::active() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else { return None };
+        let resource = crate::resource::host_copy_made(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let [viewport] = self.viewports.as_slice() else { return None };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
+            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        // A stencil quad begins the radar background group. Identify its
+        // geometry as well as its shader, since menus use the same shader.
+        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+            self.hud_radar_group = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+                let mut bytes = [0u8; 16];
+                if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+            })().is_some_and(|matched| matched) as u8;
+        }
+        let minimap = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
+            {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
+            let source = crate::resource::host_copy_made(source as This)?;
+            // SAFETY: the shared host copy remains live for this query.
+            let source = unsafe { source.texture.GetDesc() };
+            // The isolated radar surface observed in the retail Series X capture.
+            Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
+        })().unwrap_or(false);
+        let radar_group = self.hud_radar_group != 0;
+        if minimap {
+            // The adjacent clock and mouse glyph are submitted after the
+            // radar texture, until the next stencil group starts.
+            self.hud_radar_group = 2;
+        }
+        crate::hud_layout::viewport(*viewport, minimap || radar_group)
     }
 
     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
@@ -6931,11 +7054,21 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let hud = self.hud_viewport();
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+                viewports(list, &[viewport]);
+            }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if hud.is_some() {
+                scissors(list, &self.scissors);
+                viewports(list, &self.viewports);
+            }
+
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -7915,6 +8048,23 @@ pub(crate) fn loom_report(frames: f64) {
 mod entry_cache_tests {
     use super::*;
 
+    #[test]
+    fn texture_conflicts_keep_the_hot_entry() {
+        let mut c = EntryCache::default();
+        let now = Counts { moved: 1, buffers: 1, textures: 1, objects: 1 };
+        c.sync(1,1,1,1);
+        let rec: Vec<_> = (0..100000).map(|i| [i,0,0,0])
+            .filter(|&r| EntryCache::hash_set(r,0)==255).take(3).collect();
+        let entry = Entry { word: 42, owed:false, lasts:Lasts::Counts, own:Own::View };
+        c.insert(rec[0],0,&entry,false,now);
+        c.insert(rec[1],0,&entry,false,now);
+        assert!(c.lookup(rec[0],0,now,true).is_some());
+        c.insert(rec[2],0,&entry,false,now);
+        assert!(c.lookup(rec[0],0,now,true).is_some());
+        assert!(c.lookup(rec[1],0,now,true).is_none());
+        assert!(c.lookup(rec[2],0,Counts{textures:2,..now},true).is_none());
+    }
+
     /// Atlas Package v2.2 (GPL-3.0-or-later), Loom C61's unit test.
     #[test]
     fn c61_entry_cache_hit_invalidation_and_owed_bypass() {
@@ -7951,6 +8101,30 @@ mod entry_cache_tests {
 mod recycling_tests {
     use super::*;
     #[test]
+    fn merge_heap_ranges_in_place() {
+        let v = vec![(33, 40), (5, 15), (10, 25), (2, 6), (7, 9), (25, 30)];
+        let addr = v.as_ptr();
+        let result = joined(v);
+        assert_eq!(result, [(2, 30), (33, 40)]);
+        assert_eq!(result.as_ptr(), addr);
+        assert_eq!(joined(Vec::new()), []);
+    }
+
+    #[test]
+    fn unchanged_heap_ranges_reuse_the_snapshot() {
+        let mut p = Picks::default();
+        p.ranges_changed = true;
+        assert!(matches!(p.ranges(true), RangeList::Local(_)));
+        assert!(matches!(p.ranges(true), RangeList::Shared(_)));
+        assert!(matches!(p.ranges(false), RangeList::Local(_)));
+        let a = p.snapshot();
+        p.refresh(3, Some(Picked { copy: None, entry: Some(3), watch: (8, 24) }));
+        assert!(std::sync::Arc::ptr_eq(&a, &p.snapshot()));
+        p.refresh(3, None);
+        assert!(std::sync::Arc::ptr_eq(&a, &p.snapshot()));
+    }
+
+    #[test]
     fn refresh_tracks_rewrites_and_removal() {
         let mut p = Picks::default();
         for (entry, watch) in [(1, (8, 24)), (1, (8, 24)), (2, (8, 24)), (2, (16, 32))] {
@@ -7976,5 +8150,53 @@ mod recycling_tests {
         s.upload_block(4096, 32);
         s.reset(std::ptr::null_mut());
         assert!(s.upload_blocks.is_empty());
+    }
+}
+
+fn map_hud_scissors_into(
+    output: &mut Vec<RECT>,
+    source: &[RECT],
+    viewport: D3D12_VIEWPORT,
+) {
+    output.clear();
+    output.extend(source.iter().map(|r| RECT {
+        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+    }));
+}
+
+#[cfg(test)]
+mod hud_scissors_reuse_tests {
+    use super::{map_hud_scissors_into, RECT};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    #[test]
+    fn reuses_capacity_and_clears_previous_scissors() {
+        let source = [RECT { left: 10, top: 20, right: 30, bottom: 40 }];
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut output = Vec::new();
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        let capacity = output.capacity();
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            (output[0].left, output[0].top, output[0].right, output[0].bottom),
+            (5, 10, 15, 20)
+        );
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        assert_eq!(output.capacity(), capacity);
+        map_hud_scissors_into(&mut output, &[], viewport);
+        assert!(output.is_empty());
+        assert_eq!(output.capacity(), capacity);
     }
 }

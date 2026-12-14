@@ -228,7 +228,7 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// graphics.taa is pinned off on every settings apply, including resets.
+/// graphics.taa follows the launcher choice on every apply, including resets.
 pub const TITLE_TAA: Target = field(0x4CC, Kind::I32);
 
 /// Every option, in the order of the file and the menu. Left out of the

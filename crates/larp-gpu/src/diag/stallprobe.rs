@@ -104,14 +104,14 @@ impl Stall {
         self.last_sample = Instant::now();
     }
 
-    fn report(&self, gap_ms: u64, number: u32, locate: fn(usize) -> String) -> String {
+    fn report(&self, gap_ms: u64, number: u32, start_ms: u64, locate: fn(usize) -> String) -> String {
         let sampled_ms = self.last_sample.duration_since(self.first_sample).as_secs_f64() * 1e3;
         let cpu_ms = |t: &Thread| t.last_cpu.saturating_sub(t.first_cpu) as f64 / 1e4;
         let mut out = String::with_capacity(8192);
         let _ = writeln!(
             out,
             "STALL #{number} after t={:.3}s: no frame presented for {gap_ms} ms; {} samples over the last {:.0} ms \
-             (every {} ms from {START_MS} ms on); frame thread {}, present thread {}",
+             (every {} ms from {start_ms} ms on); frame thread {}, present thread {}",
             self.at_s,
             self.samples,
             sampled_ms,
@@ -184,6 +184,8 @@ pub(super) fn start(send: impl Fn(String) + Send + 'static, running: fn() -> boo
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
+        let driving = std::env::var("KESTREL_DRIVE_PROFILE").as_deref() == Ok("1");
+        let (start_ms,report_ms) = if driving { (72,90) } else { (START_MS,REPORT_MS) };
         let mut last = PRESENTS.load(Relaxed);
         let mut since = Instant::now();
         let mut stall: Option<Stall> = None;
@@ -194,16 +196,16 @@ pub(super) fn start(send: impl Fn(String) + Send + 'static, running: fn() -> boo
             if now != last {
                 let gap = since.elapsed().as_millis() as u64;
                 if let Some(s) = stall.take()
-                    && gap >= REPORT_MS
+                    && gap >= report_ms
                     && reports < MOST_REPORTS
                 {
                     reports += 1;
-                    send(s.report(gap, reports, sampler.locate));
+                    send(s.report(gap, reports, start_ms, sampler.locate));
                 }
                 (last, since) = (now, Instant::now());
                 continue;
             }
-            if reports >= MOST_REPORTS || since.elapsed() < Duration::from_millis(START_MS) {
+            if reports >= MOST_REPORTS || since.elapsed() < Duration::from_millis(start_ms) {
                 continue;
             }
             let s = stall.get_or_insert_with(|| Stall {

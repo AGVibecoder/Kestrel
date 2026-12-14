@@ -95,7 +95,7 @@ pub(crate) struct Host {
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    copy_waited: [Mutex<u64>; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -265,11 +265,10 @@ impl Spans {
             from = a;
             to = to.max(b);
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
+        // Merge touching spans without allocating an index vector for each copy.
+        while let Some((&a, &b)) = self.0.range(from..=to).next() {
+            self.0.remove(&a);
+            to = to.max(b);
         }
         self.0.insert(from, to);
     }
@@ -289,6 +288,13 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     if copies.len() == 1 {
         return vec![vec![0]];
     }
+    // A stream sorted by destination and offset has no overlap, so both range maps can be skipped.
+    if copies.iter().all(|c| c.2 != 0) && copies.windows(2).all(|p| {
+        p[0].0 < p[1].0 || (p[0].0 == p[1].0
+            && p[0].1.checked_add(p[0].2).is_some_and(|end| end <= p[1].1))
+    }) {
+        return vec![(0..copies.len()).collect()];
+    }
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
@@ -298,8 +304,10 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
             later.add(at, at + len);
         }
     }
+    // Reuse the hash table after the backwards pass, retaining its capacity.
+    later.clear();
     let mut runs: Vec<Vec<usize>> = Vec::new();
-    let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
+    let mut run = later;
     for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
         if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
             runs.push(Vec::new());
@@ -1329,6 +1337,13 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    // Existing queue and submit-thread clocks, sampled only at the FPS interval.
+    let submit_idle = behind.min(idle);
+    tracing::info!(
+        "GPU idle per frame: {idle:.2} ms, submit thread working {submit_idle:.2} ms, \
+         no submission work {:.2} ms; graphics waiting {graphics:.2} ms, compute waiting {compute:.2} ms",
+        idle - submit_idle
+    );
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -1748,7 +1763,7 @@ fn create() -> windows::core::Result<Host> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: std::array::from_fn(|_| Mutex::new(0)),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -3586,6 +3601,7 @@ fn take_pooled_upload(
         }
         UPLOAD_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
         let (buffer, data) = make(cap)?;
+        if kind == UPLOAD_KIND_UPLOAD { copy_worker::replenish(idx,cap); }
         return Some((buffer, data, cap, false));
     }
     let (buffer, data) = make(size)?;
@@ -4084,7 +4100,7 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize, u64)>,
     /// What its lists touch, for the other host queue's work sent while
     /// it may run.
-    touch: Option<Box<Touch>>,
+    touch: Option<TouchLease>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
@@ -4107,7 +4123,7 @@ struct Flight {
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
     /// As [`Sent`]'s.
-    touch: Option<Box<Touch>>,
+    touch: Option<TouchLease>,
     /// As [`Sent`]'s, landed with its lists.
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
@@ -4168,13 +4184,68 @@ struct Touch {
     from: u64,
 }
 
+// These tables belong to one in-flight submission. Reuse only after the
+// last owner drops the flight. No keys, resource references or fence values
+// cross submissions. Never wait for the other queue to return storage.
+static TOUCH_POOL: Mutex<Vec<Box<Touch>>> = Mutex::new(Vec::new());
+struct TouchLease(Option<Box<Touch>>);
+impl std::ops::Deref for TouchLease {
+    type Target = Touch;
+    fn deref(&self) -> &Touch { self.0.as_deref().unwrap() }
+}
+impl TouchLease {
+    fn acquire(from: u64) -> Self {
+        let mut t = TOUCH_POOL.try_lock().ok().and_then(|mut p| p.pop()).unwrap_or_default();
+        t.from = from;
+        Self(Some(t))
+    }
+}
+impl Drop for TouchLease {
+    fn drop(&mut self) {
+        let Some(mut t) = self.0.take() else { return };
+        let capacity = t.textures.capacity() + t.reads.capacity() + t.writes.capacity()
+            + t.steps.capacity() + t.held.capacity() + t.card.capacity() + t.fills.capacity();
+        if !(32..=8192).contains(&capacity) { return; }
+        t.textures.clear();
+        t.reads.clear();
+        t.writes.clear();
+        t.steps.clear();
+        t.held.clear();
+        t.card.clear();
+        t.fills.clear();
+        t.from = 0;
+        if let Ok(mut pool) = TOUCH_POOL.try_lock() && pool.len() < 12 {
+            pool.push(t);
+        }
+    }
+}
+
+#[test]
+fn recycled_touch_has_no_prior_hazards() {
+    let mut lease = TouchLease::acquire(123);
+    let touch = lease.0.as_mut().unwrap();
+    touch.held.extend(1..60);
+    touch.card.insert(12);
+    touch.fills.insert(14);
+    touch.reads.insert(18, vec![(3,6)]);
+    touch.writes.insert(20, vec![(5,8)]);
+    touch.steps.insert(21, vec![(3,9)]);
+    touch.textures.insert(19, TexUse { write: true, bracket: true });
+    drop(lease);
+    let clean = TouchLease::acquire(456);
+    assert_eq!(clean.from,456);
+    assert!(clean.textures.is_empty() && clean.held.is_empty() && clean.reads.is_empty());
+    assert!(clean.steps.is_empty() && clean.writes.is_empty() && clean.card.is_empty() && clean.fills.is_empty());
+}
+
 impl Touch {
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
-    fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+    fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> TouchLease {
         use std::sync::Arc;
-        let mut t = Touch { from, ..Touch::default() };
+        let mut lease = TouchLease::acquire(from);
+        let t = lease.0.as_mut().unwrap();
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
@@ -4195,9 +4266,7 @@ impl Touch {
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys() {
-                    t.held.insert(key);
-                }
+                t.held.extend(deferred.copies_held.keys().copied());
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
@@ -4221,7 +4290,7 @@ impl Touch {
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
             *ranges = crate::shadow::joined(std::mem::take(ranges));
         }
-        t
+        lease
     }
 
     /// Whether the submission names host copy `shadow` at all.
@@ -7267,18 +7336,39 @@ impl Host {
                 fail(format_args!("no list for the copy queue"));
             };
             let mut local = [0u64; 2 * COPY_CLASSES];
+            let parallel = if opt { copy_worker::split(run,copies) } else { None };
+            let mut other = None;
             // SAFETY: the list's last submission finished; live buffers (the
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, run, &mut local);
+                    if let Some((at, rx)) = parallel {
+                        let (left,right) = run.split_at_mut(at);
+                        emit_run(&list, left, &mut local);
+                        if let Ok(Some((second,counts)))=rx.recv() {
+                            for (a,b) in local.iter_mut().zip(counts) { *a+=b; }
+                            other=Some(second);
+                        } else {
+                            emit_run(&list,right,&mut local);
+                        }
+                    } else { emit_run(&list,run,&mut local); }
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if let Some(second)=other.as_ref() {
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?), Some(second.1.cast()?)]);
+                    } else {
+                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })
             };
             if let Err(e) = sent {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
+            }
+            if let Some(second)=other {
+                keep_copy(number,second);
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1,Ordering::Relaxed);
+                static FIRST:std::sync::Once=std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(count=run.len(),"Kestrel parallel COPY recorded"));
             }
             keep_copy(number, (lease, list));
             for (idx, val) in local.into_iter().enumerate() {
@@ -7316,11 +7406,11 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
-        let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
+        let mut waited = self.copy_waited[queue].lock().unwrap_or_else(|e| e.into_inner());
+        if value <= *waited {
             return;
         }
-        waited[queue] = value;
+        *waited = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
@@ -10089,7 +10179,7 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch = late.then(|| Touch::of(runs, card.as_ref(), &noted, submitted[queue]));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -13392,6 +13482,12 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        // Scope all the periodic reports, including the frame-time distribution
+        // and pipeline sample, so none can wait behind a stalled log sink.
+        larp_core::logging::meter_event(|| self.report_second(hwnd, elapsed));
+    }
+
+    fn report_second(&mut self, hwnd: HWND, elapsed: std::time::Duration) {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
@@ -13510,8 +13606,22 @@ impl Meter {
             busy_percent: busy,
         });
         crate::hostmem::second();
-        crate::texplaces::second();
-        crate::texlinks::second();
+        if crate::texplaces::log_on() || crate::texlinks::on() {
+            // Coalesce timer ticks while a previous diagnostics write is pending.
+            // Texture events live in their original queues until consumed.
+            static IO: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+            if let Some(tx) = IO.get_or_init(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new().name("kestrel-tex-log".into()).spawn(move || {
+                    while rx.recv().is_ok() {
+                        crate::texplaces::second();
+                        crate::texlinks::second();
+                    }
+                }).ok()?;
+                Some(tx)
+            }) { let _ = tx.try_send(()); }
+            else { crate::texplaces::second(); crate::texlinks::second(); }
+        }
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -13560,6 +13670,10 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let hits = crate::draw::HEAP_SNAPSHOT_HITS.swap(0, Ordering::Relaxed) as f64 / frames;
+        if picked > 0.0 {
+            tracing::info!("heap ranges per frame: {picked:.2} passes, {hits:.2} cached, {picked_ms:.3} ms total heap work");
+        }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -15291,3 +15405,5 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+mod copy_worker;

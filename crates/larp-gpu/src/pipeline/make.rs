@@ -225,6 +225,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        stop_if_exhausted();
         if self.made.get().is_some() {
             return;
         }
@@ -1050,19 +1051,27 @@ fn unused_left_out(p: &Pending) -> bool {
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
-static ARCHIVE_VARIANT: OnceLock<super::created::Listed> = OnceLock::new();
+static STARTUP_VARIANTS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+static ARCHIVE_VARIANTS: Mutex<Vec<super::created::Listed>> = Mutex::new(Vec::new());
 
 fn queue_variant(base: &Arc<Pending>, recipe: super::created::Listed) {
+    // Both the warm list and the game can submit the same variant. Keep one
+    // target for each key, including inferred mesh targets outside the manifest.
+    let key = recipe.key();
+    if !STARTUP_VARIANTS.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default).insert(key) {
+        return;
+    }
     if !base.shaders.iter().map(|s| (s.stage, &s.hash)).eq(recipe.shaders.iter().map(|(s,h)| (*s,h))) {
         // The archive scan may still be in progress. Resolve at the phase barrier.
-        let _ = ARCHIVE_VARIANT.set(recipe);
+        let mut variants = ARCHIVE_VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+        variants.push(recipe);
         return;
     }
     queue_pair(base.shaders.clone(), &recipe);
 }
 
-fn queue_archive_variant() {
-    let Some(recipe) = ARCHIVE_VARIANT.get() else { return };
+fn queue_archive_variant(recipe: &super::created::Listed) {
     let programs: Option<Vec<_>> = {
         let table = super::SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(table) = table.as_ref() else { return };
@@ -1211,6 +1220,23 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 static PHASES_READY: AtomicBool = AtomicBool::new(false);
+static STARTUP_OOM: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn check_allocation_error(code: i32) {
+    if code == 0x8007000eu32 as i32 && !PHASES_READY.load(Ordering::Acquire)
+        && !STARTUP_OOM.swap(true, Ordering::AcqRel)
+    {
+        tracing::error!("pipeline allocation failed (E_OUTOFMEMORY), stopping before gameplay");
+    }
+}
+
+fn stop_if_exhausted() {
+    if STARTUP_OOM.load(Ordering::Acquire) {
+        tracing::error!("startup cancelled: Direct3D could not allocate all pipelines");
+        std::process::exit(32);
+    }
+}
+
 static BUILDING_PHASES: AtomicBool = AtomicBool::new(false);
 
 /// Enter pressure control before constructors enqueue their first PSO.
@@ -1243,20 +1269,35 @@ pub fn wait_until_all_made() {
     {
         std::thread::sleep(Duration::from_millis(50));
     }
-    if keep_all() && ARCHIVE_VARIANT.get().is_some() {
-        queue_archive_variant();
+    if keep_all() {
+        let variants = std::mem::take(&mut *ARCHIVE_VARIANTS.lock().unwrap_or_else(|e| e.into_inner()));
+        for recipe in &variants {
+            queue_archive_variant(recipe);
+        }
         while WAITING.load(Ordering::Acquire) > 0 {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
     // Count successful resident PSOs only, never queued or excluded ones.
+    let mut targets = STARTUP_VARIANTS.lock().unwrap_or_else(|e| e.into_inner())
+        .take().unwrap_or_default();
+    if keep_all() {
+        targets.extend(super::created::variants::targets().map(str::to_owned));
+    }
     let variants = {
         let map = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let resident = |k: &str| map.as_ref().and_then(|m| m.get(k))
             .is_some_and(|p| matches!(p.made.get(), Some(Some(_))));
-        super::created::variants::targets()
-            .filter(|k| resident(k) && resident(&quad_key(k))).count() as u32
+        targets.iter().filter(|k| resident(k) && resident(&quad_key(k))).count() as u32
     };
+    if keep_all() {
+        let missing = targets.len().saturating_sub(variants as usize);
+        tracing::info!(expected = targets.len(), resident_pairs = variants, missing, "startup pipeline variants");
+        if missing != 0 {
+            tracing::warn!(missing, "startup incomplete: some variant pairs unavailable");
+        }
+    }
+    stop_if_exhausted();
     super::audit::begin(keep_all(), variants);
     PHASES_READY.store(true, Ordering::Release);
     BUILDING_PHASES.store(false, Ordering::Release);
