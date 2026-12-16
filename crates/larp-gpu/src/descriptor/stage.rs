@@ -146,6 +146,7 @@ const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
 const LOG: usize = 4096;
+
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -583,7 +584,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
+        if log.len() == crate::heap_history::limit(LOG) {
             log.pop_front();
         }
         log.push_back((seq, start, end));
@@ -697,10 +698,7 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
         return Some(Vec::new());
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    crate::heap_history::window(&log, after, upto, |c| c.0, |c| (c.1, c.2))
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -717,7 +715,9 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    log.back().is_some_and(|c| !crate::heap_history::recent(stamp, c.0, LOG))
+        || log.front().is_some_and(|c| c.0 > stamp.saturating_add(1))
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -866,7 +866,7 @@ fn answers(key: u64, generation: u32) -> bool {
 /// and the range, and by the bit length of the range's size the (start, id)
 /// pairs in order, so a change looks in each size only at the starts that
 /// can reach it.
-struct Ranged<K, T> {
+pub(crate) struct Ranged<K, T> {
     by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
     by_start: Vec<BTreeSet<(u64, K)>>,
     /// Per class, the blocks of 2^class bytes a range of the class touches
@@ -897,7 +897,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     }
 
     /// What was kept with `id` before, if it had a range.
-    fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
+    pub(crate) fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
         let was = self.remove(id);
         let class = Self::class(from, to);
         if self.by_start.len() <= class {
@@ -913,7 +913,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
     }
 
     /// What was kept with `id`, if it had a range.
-    fn remove(&mut self, id: K) -> Option<T> {
+    pub(crate) fn remove(&mut self, id: K) -> Option<T> {
         let (with, from, to) = self.by_id.remove(&id)?;
         let class = Self::class(from, to);
         self.by_start[class].remove(&(from, id));
@@ -931,7 +931,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
 
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
     /// with them; the number of ids looked at, and of classes searched.
-    fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
+    pub(crate) fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
         /// A change over more of a class's blocks than this is not asked
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;

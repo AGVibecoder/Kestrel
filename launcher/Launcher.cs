@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v3.5.0";
+        public const string Version = "v3.6.0";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -427,7 +427,7 @@ namespace GameLauncher
 
         internal static string Configure21(System.Collections.Specialized.StringDictionary env, Func<string, string> get)
         {
-            var note = "Kestrel 3.5.0";
+            var note = "Kestrel 3.6.0";
             foreach (string key in new[] { "KESTREL_RT_SITES", "LARP_TEXTURE_AT_CACHE", "LARP_COPY_MEMO", "LARP_DESCRIPTOR_STRIPES" })
             {
                 env[key] = get(key.ToLowerInvariant()) == "0" ? "0" : "1";
@@ -618,6 +618,20 @@ namespace GameLauncher
             if (_s.TryGetValue(key, out v)) return v;
             Opt o;
             return Opts.ByKey.TryGetValue(key, out o) ? o.Default : "";
+        }
+
+        private TextBlock _gpuMemoryLink;
+        private bool GpuMemoryEnabled { get { return Get("kestrel_gpu_memory") != "0"; } }
+        private string GpuMemoryLabel { get { return "GPU memory  " + (GpuMemoryEnabled ? "ON" : "OFF"); } }
+        private void ToggleGpuMemory()
+        {
+            if (_running != null || _otherProcess != null) {
+                Message("Close the game before changing GPU memory mode.");
+                return;
+            }
+            Set("kestrel_gpu_memory", GpuMemoryEnabled ? "0" : "1");
+            _gpuMemoryLink.Text = GpuMemoryLabel;
+            _gpuMemoryLink.Foreground = GpuMemoryEnabled ? Pal.Text : Pal.Red;
         }
 
         private bool _performanceChanged;
@@ -3432,6 +3446,7 @@ namespace GameLauncher
             env["LARP_CACHE_DIR"] = cacheDir;
             env["LARP_DATA_DIR"] = dataDir;
             env["KESTREL_VERSION"] = Brand.Version;
+            env["KESTREL_GPU_MEMORY"] = GpuMemoryEnabled ? "1" : "0";
 
             env["LARP_DLSS_PATH"] = FolderOr("dlss_dir", "dlss");
             env["LARP_FSR_PATH"] = FolderOr("fsr_dir", "fsr");
@@ -3542,6 +3557,14 @@ namespace GameLauncher
             env["LARP_CACHE_DIR"] = cacheDir;
             env["LARP_DATA_DIR"] = dataDir;
             preNote += "Build: " + ("Kestrel " + Brand.Version) + Environment.NewLine;
+            preNote += "GPU memory mode = " + env["KESTREL_GPU_MEMORY"] + Environment.NewLine;
+            // Deliberate opt-in only. Do not pass unrelated variables from other builds.
+            if (Environment.GetEnvironmentVariable("KESTREL_DRED") == "1"
+                || (Environment.GetEnvironmentVariable("LARP_D3D12_DRED") == "1" && env["LARP_D3D12_DRED"] == null))
+                env["LARP_D3D12_DRED"] = "1";
+            if (env["LARP_D3D12_DRED"] == "0") env.Remove("LARP_D3D12_DRED");
+            if (env["LARP_D3D12_DRED"] != null)
+                preNote += "DRED requested for GPU crash diagnosis." + Environment.NewLine;
             preNote += PerformanceRules.Configure21(env, Get);
             preNote += PerformanceRules.Prepare(env, preloadOnly);
             bool wideOutput = ConfigureAspect(env, res);

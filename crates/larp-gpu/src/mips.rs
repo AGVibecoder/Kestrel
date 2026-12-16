@@ -1859,7 +1859,25 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    if !crate::gpu10::active() {
+        with_mips(|m| m.store.trim());
+        return;
+    }
+    // The global store trims once per frame. Only publish a completed
+    // check, never an empty store or a check still in progress. Producers
+    // still trim on insert. Keep the lock for the first check each frame.
+    static CHECKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if frame != 0 && CHECKED.load(std::sync::atomic::Ordering::Acquire) == frame {
+        crate::gpu10::skipped();
+        return;
+    }
+    with_mips(|m| {
+        m.store.trim();
+        if m.store.looked == frame && frame != 0 {
+            CHECKED.store(frame, std::sync::atomic::Ordering::Release);
+        }
+    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

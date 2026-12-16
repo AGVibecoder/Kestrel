@@ -358,6 +358,8 @@ pub(crate) struct Stage {
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Every constant word is assigned by this stage, with no gaps.
+    pub(crate) dense_user_data: bool,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -485,6 +487,8 @@ impl Plan {
             })
             .collect();
         Plan {
+            dense_user_data: host.user_data.len() == host.user_data_dwords() as usize
+                && host.user_data.iter().enumerate().all(|(i, u)| u.index as usize == i),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),

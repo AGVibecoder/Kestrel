@@ -106,7 +106,12 @@ mod host;
 /// Create the same process-wide device used by the title, before its startup
 /// watchdog begins. A cold driver may take longer than the title's init budget.
 pub fn prepare_graphics_device() -> bool {
-    host::host().is_some()
+    if let Some(device) = host::host() {
+        gpu8::prepare(device);
+        true
+    } else {
+        false
+    }
 }
 pub mod nvapi;
 pub mod neural;
@@ -128,6 +133,9 @@ pub mod query;
 pub mod queue;
 mod queues;
 mod scatter;
+mod gpu8;
+mod gpu9;
+mod gpu10;
 pub mod reflex;
 pub mod regions;
 pub mod resource;
@@ -160,6 +168,13 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod gpu_memory;
+mod resident;
+mod heap_groups;
+mod heap_slots;
+mod heap_history;
+mod xtx;
+mod heap_index;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

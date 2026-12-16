@@ -185,6 +185,12 @@ namespace GameLauncher {
         _song.ToolTip="Play YouTube playlist";
         _updateLink=TextButton("Check for updates",delegate{OnUpdateLinkClicked();});_updateLink.VerticalAlignment=VerticalAlignment.Center;_updateLink.Margin=new Thickness(0,0,22,0);
         DockPanel.SetDock(_updateLink,Dock.Right);bar.Children.Add(_updateLink);
+        _gpuMemoryLink=TextButton(GpuMemoryLabel,delegate{ToggleGpuMemory();});
+        _gpuMemoryLink.ToolTip="Use GPU memory optimizations on supported hardware. Changes apply on the next launch.";
+        _gpuMemoryLink.Foreground=GpuMemoryEnabled ? Pal.Text : Pal.Red;
+        _gpuMemoryLink.VerticalAlignment=VerticalAlignment.Center;
+        _gpuMemoryLink.Margin=new Thickness(0,0,20,0);
+        DockPanel.SetDock(_gpuMemoryLink,Dock.Right);bar.Children.Add(_gpuMemoryLink);
         return bar;
     }
  }

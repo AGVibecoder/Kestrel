@@ -6,7 +6,7 @@
 //! and 16-byte vectorized `Load4`/`Store4` copies.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -77,7 +77,7 @@ struct ScatterState {
     _desc_buf: ID3D12Resource,
     desc_gpu: u64,
     desc_data: *mut u8,
-    cursor: AtomicUsize,
+    cursor: Mutex<crate::gpu8::Ring>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `desc_data` is persistently mapped
@@ -148,22 +148,19 @@ impl ScatterState {
         // SAFETY: live committed upload buffer.
         let desc_gpu = unsafe { desc_buf.GetGPUVirtualAddress() };
         tracing::info!("perf: GPU compute scatter uploader ready (8 MiB descriptor ring)");
-        Ok(ScatterState { root, pso, _desc_buf: desc_buf, desc_gpu, desc_data, cursor: AtomicUsize::new(0) })
+        Ok(ScatterState { root, pso, _desc_buf: desc_buf, desc_gpu, desc_data, cursor: Mutex::default() })
     }
 
     /// Reserves space for `count` `CopyDesc` entries in the upload ring, returning
     /// `(gpu_va, write_ptr)`. Returns `None` if `count` exceeds the ring capacity.
-    fn alloc_descs(&self, count: usize) -> Option<(u64, *mut CopyDesc)> {
+    fn alloc_descs(&self, count: usize, number: u64) -> Option<(u64, *mut CopyDesc)> {
         let bytes = count.checked_mul(size_of::<CopyDesc>())?;
         let aligned = bytes.next_multiple_of(256);
         if aligned > DESC_RING_BYTES {
             return None;
         }
-        let mut cur = self.cursor.load(Ordering::Relaxed);
-        if cur + aligned > DESC_RING_BYTES {
-            cur = 0;
-        }
-        self.cursor.store(cur + aligned, Ordering::Relaxed);
+        let cur = self.cursor.lock().unwrap_or_else(|e|e.into_inner())
+            .reserve(aligned, DESC_RING_BYTES, number, crate::host::finished())?;
         // SAFETY: `cur + bytes <= DESC_RING_BYTES` inside persistently mapped upload memory.
         let ptr = unsafe { self.desc_data.add(cur).cast::<CopyDesc>() };
         Some((self.desc_gpu + cur as u64, ptr))
@@ -198,6 +195,9 @@ pub(crate) unsafe fn emit_run(
     copies: &[CopyRef<'_>],
     run: &mut [usize],
     local: &mut [u64],
+    number: u64,
+    enhanced: &ID3D12GraphicsCommandList7,
+    barrier: &D3D12_BARRIER_GROUP,
 ) -> (bool, bool) {
     let Some(st) = state(host) else {
         return (false, false);
@@ -214,11 +214,13 @@ pub(crate) unsafe fn emit_run(
     let mut descs: Vec<CopyDesc> = Vec::new();
     let mut batches: Vec<(u64, u64, u32, u32)> = Vec::new(); // (to_va, from_va, start_idx, count)
     let mut did_copy = false;
+    let mut pending = Vec::new();
 
     let mut i = 0;
     while i < run.len() {
         let first = &copies[run[i]];
         let mut len = first.len;
+        let first_index = run[i];
         let to_raw = first.to.as_raw();
         let from_raw = first.from.as_raw();
         while i + 1 < run.len() {
@@ -238,9 +240,10 @@ pub(crate) unsafe fn emit_run(
         local[2 * first.class as usize] += 1;
         local[2 * first.class as usize + 1] += len;
 
-        if can_scatter(first, len) {
+        if can_scatter(first, len) && len <= 32768 {
             // SAFETY: live D3D12 buffers.
             let (to_va, from_va) = unsafe { (first.to.GetGPUVirtualAddress(), first.from.GetGPUVirtualAddress()) };
+            pending.push((first_index, len));
             let idx = descs.len() as u32;
             descs.push(CopyDesc {
                 src_off: first.offset as u32,
@@ -268,19 +271,27 @@ pub(crate) unsafe fn emit_run(
         return (false, did_copy);
     }
 
-    let Some((descs_gpu, dst_ptr)) = st.alloc_descs(descs.len()) else {
-        // Ring overflow (virtually impossible at 8 MiB): fall back to CopyBufferRegion.
-        // SAFETY: live buffers and open direct list.
-        unsafe {
-            for &idx in run.iter() {
-                let c = &copies[idx];
-                if can_scatter(c, c.len) {
-                    list.CopyBufferRegion(c.to, c.at, c.from, c.offset, c.len);
-                }
-            }
+    // One dispatch per source/destination pair. Avoid single-copy dispatches
+    // and never recycle descriptors that could still be read by the GPU.
+    let worth_it = descs.len() >= 4 && descs.len() >= batches.len()*3;
+    let reservation = if worth_it { st.alloc_descs(descs.len(),number) } else { None };
+    let Some((descs_gpu, dst_ptr)) = reservation else {
+        if worth_it { crate::gpu8::counted(0,0,0,true); }
+        // Only spans that have not already been copied. In particular a
+        // merged large span must not be replayed as its original fragments.
+        for (idx,len) in pending {
+            let c = &copies[idx];
+            unsafe { list.CopyBufferRegion(c.to,c.at,c.from,c.offset,len); }
         }
         return (false, true);
     };
+    crate::gpu8::counted(batches.iter().map(|b|b.3.div_ceil(MAX_GROUPS) as usize).sum(),
+        descs.len(),pending.iter().map(|p|p.1).sum(),false);
+    if did_copy {
+        // Copy destination and UAV accesses may refer to different portions
+        // of the same buffer.
+        unsafe { enhanced.Barrier(std::slice::from_ref(barrier)); }
+    }
 
     // SAFETY: `dst_ptr` points into persistently mapped upload memory for `descs.len()` entries.
     unsafe {

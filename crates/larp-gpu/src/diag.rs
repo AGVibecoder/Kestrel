@@ -52,6 +52,8 @@ fn mode() -> u8 {
     })
 }
 
+pub(crate) fn active_timing() -> bool { mode() != 0 }
+
 static AIM_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Input intent at the last poll. A trigger can also mean brake in a vehicle.
@@ -132,6 +134,7 @@ struct State {
     last: Option<Instant>,
     drawn: u64,
     submission_us: [u64; 2],
+    breakdown: crate::gpu8::Meter,
     /// The running average frame time, ms (hitch frames count at most
     /// twice the average, so one hitch does not hide the next).
     average_ms: f64,
@@ -208,7 +211,8 @@ pub(crate) fn frame(drawn: u64, submission_us: [u64; 2]) {
         s.hitches += 1;
         s.summary.hitches += 1;
     }
-    if hitch || mode == 2 {
+    let stages = s.breakdown.sample(hitch || ms >= 50.0);
+    if hitch || mode == 2 || ms >= 50.0 {
         let detail = if mode == 2 {
             let input = AIM_INPUT.load(Relaxed);
             let counts = crate::host::PREPARING.each_ref().map(|n| n.load(Relaxed));
@@ -219,8 +223,8 @@ pub(crate) fn frame(drawn: u64, submission_us: [u64; 2]) {
         };
         let t = s.started.elapsed().as_secs_f64();
         let _ = s.tx.send(Msg::Text(format!(
-            "  {} t={t:.3}s frame={ms:.1}ms (avg {average:.1}) draws={draws} prep={prep:.1}ms gpu-wait={wait:.1}ms{detail}\n",
-            if hitch { "HITCH" } else { "f" },
+            "  {} t={t:.3}s frame={ms:.1}ms (avg {average:.1}) draws={draws} prep={prep:.1}ms gpu-wait={wait:.1}ms{detail}{stages}\n",
+            if hitch { "HITCH" } else if mode == 2 { "f" } else { "SLOW" },
         )));
     }
     s.average_ms = if average == 0.0 { ms } else { average * 0.9 + ms.min(average * 2.0) * 0.1 };
@@ -440,6 +444,7 @@ fn start(drawn: u64, submission_us: [u64; 2]) -> Option<State> {
         last: None,
         drawn,
         submission_us,
+        breakdown: Default::default(),
         average_ms: 0.0,
         aim: AimFrames::default(),
         times: Vec::with_capacity(256),

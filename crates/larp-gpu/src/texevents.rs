@@ -920,6 +920,7 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
+    if detiled && crate::gpu9::enabled(){crate::gpu9::texture(!by_drain,f.total);}
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
         // Released while it was read: the bytes may be anything.
@@ -957,29 +958,37 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
+/// Independent workers prepare textures. Each event still has one reader
+/// (Bytes::Reading). Only the submission thread publishes, in queue order.
 fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+    static THREAD: OnceLock<Option<std::sync::mpsc::Sender<Arc<Late>>>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+        let queue=Arc::new(Mutex::new(receive));
+        let parallel=crate::gpu9::enabled()
+             && crate::host::host().is_some_and(crate::xtx::enabled)
+             && std::env::var("KESTREL_TEXTURE_WORKERS").as_deref()!=Ok("1");
+        let count=if parallel {std::thread::available_parallelism().map_or(1,|n|(n.get()/6).clamp(1,3))}else{1};
+        let mut started=0;
+        for i in 0..count {
+            let input=queue.clone();
+            let work=move || {
+                crate::host::frame_thread();
+                loop {
+                    let next=input.lock().unwrap_or_else(|e|e.into_inner()).recv();
+                    let Ok(late)=next else {break;};
+                    read_late(&late,false);
+                }
+            };
+            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work){
+                Ok(_)=>started+=1,
+                Err(e)=>{tracing::warn!("texture events: could not start worker {e}");break;}
             }
         }
+        tracing::info!(started,"Kestrel texture workers");
+        (started>0).then_some(send)
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
-    }
+    if let Some(send)=thread {let _=send.send(late.clone());}
 }
 
 /// (A pooled upload, back in the pool once every cut of it was retired:

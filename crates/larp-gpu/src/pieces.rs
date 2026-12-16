@@ -245,10 +245,11 @@ impl Piece {
 
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
+    direct: Option<crate::gpu9::Mapping>,
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
+    /// A large buffer's free units: first unit â†’ units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
@@ -259,7 +260,7 @@ struct Buffer {
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
-    Units(u32, u32, u32, Option<crate::sparse::Span>),
+    Units(u32, u32, u32, Option<crate::sparse::Span>, u64),
     /// An own buffer's slots.
     Own(u32),
 }
@@ -273,6 +274,9 @@ struct Upload {
 
 #[derive(Default)]
 struct State {
+    // Writers release the state lock while they touch title memory. The id
+    // remains reserved even if another thread ends the piece in the meantime.
+    writing: std::collections::HashSet<u64>,
     /// By first slot.
     buffers: BTreeMap<u32, Buffer>,
     /// Slots taken, by any buffer.
@@ -298,6 +302,8 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Wakes a concurrent refill waiting for a piece's first CPU write.
+static PUBLISHED: Condvar = Condvar::new();
 /// Signalled when a submission took what waited.
 static DRAINED: Condvar = Condvar::new();
 
@@ -337,12 +343,17 @@ impl State {
 
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
-        let finished = crate::host::submissions().1;
+        self.settle_through(crate::host::submissions().1);
+    }
+
+    fn settle_through(&mut self, finished: u64) {
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
+            if let Some((_, Rest::Units(_,_,_,_,id))) = self.resting.front()
+                && self.writing.contains(id) {break;}
             let Some((_, rest)) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
-                Rest::Units(slot, first, n, span) => {
+                Rest::Units(slot, first, n, span, _) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
                     }
@@ -395,7 +406,8 @@ impl State {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
-        let sparse = if large {
+        let visible = if large {crate::gpu9::allocate(host,size)} else {None};
+        let sparse = if large && visible.is_none() {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
@@ -409,12 +421,16 @@ impl State {
         } else {
             None
         };
+        let (mapped_resource, direct) = match visible {
+            Some((b,m)) => (Some(b),Some(m)),
+            None => (None,None),
+        };
         let resource = match &sparse {
             Some(s) => {
                 crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
                 Some(s.resource().clone())
             }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+            None => mapped_resource.or_else(||host.uav_buffer(crate::hostmem::Pool::Geometry, size)),
         };
         let Some(resource) = resource else {
             add(NO_BUFFER, 1);
@@ -437,7 +453,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, direct, slots, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -512,7 +528,7 @@ impl State {
         }
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
-        let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
+        let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span, p.id) };
         self.resting.push_back((started, rest));
     }
 
@@ -666,7 +682,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (address, id) = {
+    let (address, id, first) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         s.settle();
@@ -723,12 +739,27 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
-        (address, id)
+        let first = if len>0 {
+            s.buffers.get(&slot).and_then(|b|b.direct.as_ref()).and_then(|m|m.destination(offset,plen))
+        } else {None};
+        if first.is_some(){s.writing.insert(id);}
+        (address, id, first)
     };
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    let direct = if let Some(dst) = first {
+        // SAFETY: room() removed these units from the completed free list.
+        // No queued copy ever used these units, and settle cannot recycle
+        // them until this writer has published the bytes and dropped its id.
+        let ok=unsafe{crate::gpu9::publish(dst,system,len)};
+        let mut g=state();
+        if let Some(s)=g.as_mut(){s.writing.remove(&id);}
+        drop(g);
+        PUBLISHED.notify_all();
+        ok
+    } else {false};
+    if !direct {go_up(address, id, system, len, 0);}
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -785,6 +816,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
+    while g.as_ref().is_some_and(|s|s.writing.contains(&id)){
+        g=PUBLISHED.wait(g).unwrap_or_else(|e|e.into_inner());
+    }
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
@@ -792,6 +826,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     };
     let (to, offset_in) = to;
+    if let Some(p) = s.pieces.get(&address)
+        && let Some(map) = s.buffers.get_mut(&p.slot).and_then(|b| b.direct.as_mut()) {
+        map.ordered(offset_in+at,len as u64);
+    }
+    crate::gpu9::staged(len as u64);
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -1517,5 +1556,26 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod gpu9_tests {
+    use super::*;
+    #[test]
+    fn publication_retirement_requires_fence_and_finished_writer() {
+        let mut s = State::default();
+        s.writing.insert(7);
+        s.resting.push_back((41,Rest::Units(1,2,3,None,7)));
+        s.resting.push_back((42,Rest::Units(1,5,3,None,8)));
+        s.settle_through(42);
+        assert_eq!(s.resting.len(),2);
+        s.writing.remove(&7);
+        s.settle_through(40);
+        assert_eq!(s.resting.len(),2);
+        s.settle_through(41);
+        assert_eq!(s.resting.len(),1);
+        s.settle_through(42);
+        assert!(s.resting.is_empty());
     }
 }

@@ -30,6 +30,7 @@ use crate::host::host;
 
 /// Bytes of an upload arena (4 MiB when GPU_UPLOAD VRAM is active so all
 /// 8 shards fit comfortably inside L3/Infinity Cache; 16 MiB otherwise).
+pub(crate) static DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn arena_bytes() -> u64 {
     if crate::perf_flags::opt_gpu_upload_staging() { 4 << 20 } else { 16 << 20 }
 }
@@ -245,8 +246,18 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { arena_bytes() };
-        let (buffer, data) = if !self.own && crate::perf_flags::opt_gpu_upload_staging() {
+        let pooled = crate::xtx::enabled(host);
+        let direct = !pooled && !self.own && (crate::perf_flags::opt_gpu_upload_staging()
+            || (crate::perf_flags::gpu_memory()
+                && crate::cardmem::figures().is_some_and(|f| f.budget >= (12 << 30))
+                && crate::cardmem::may_place(bytes)));
+        let (buffer, data) = if pooled {
+            crate::xtx::map(host, crate::hostmem::Pool::Upload, bytes)
+                .inspect(|_| { DIRECT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed); })
+                .or_else(|| host.system_upload_buffer(crate::hostmem::Pool::Upload, bytes))?
+        } else if direct {
             host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes)
+                .inspect(|_| { DIRECT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed); })
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::Upload, bytes))?
         } else {
             host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?

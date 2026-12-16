@@ -22,15 +22,16 @@ use std::sync::Mutex;
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
-pub(crate) const PAGE: usize = 64 << 10;
+pub(crate) const PAGE: usize = crate::gpu_memory::BLOCK;
 /// The kernel's page, the unit of its answers.
-const KERNEL_PAGE: usize = 4096;
+const KERNEL_PAGE: usize = crate::gpu_memory::SLICE;
+use crate::gpu_memory::{Stamp, bit};
 
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
     /// Page number → the asking that last found it written.
-    written: BTreeMap<usize, u64>,
+    written: BTreeMap<usize, Stamp>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -223,7 +224,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     let now = j.asked;
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.written.entry(page).or_default().record(now, u16::MAX);
     }
 }
 
@@ -284,11 +285,15 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
-    }
+    record_kernel(j, count, granularity as usize, now);
     true
+}
+
+// The journal retains the latest kernel slice mask for every overlapping mirror.
+fn record_kernel(j: &mut Journal, count: usize, grain: usize, now: u64) {
+    for &at in &j.found[..count] {
+        j.written.entry(at / PAGE).or_default().record(now, bit(at, grain));
+    }
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -302,7 +307,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     j.ahead
         .iter()
         .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w.latest)).collect()))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -310,7 +315,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// this asking's number, which is higher than any in the list but those the
 /// kernel just reported. `None` if the memory is neither write-watched nor
 /// view memory, which is guarded.
-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, Stamp)>)> {
     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
@@ -376,9 +381,9 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    record_kernel(j, count, granularity as usize, now);
+    for page in guarded {
+        j.written.entry(page).or_default().record(now, u16::MAX);
     }
     Some((
         now,

@@ -144,11 +144,23 @@ pub(crate) fn opt_direct_copy() -> bool {
 
 #[inline]
 pub(crate) fn opt_scatter_upload() -> bool {
+    if crate::gpu8::active() { return true; }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_OPT_SCATTER_UPLOAD")
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on"));
         tracing::info!(on, "perf: GPU compute scatter uploader (LARP_OPT_SCATTER_UPLOAD)");
+        on
+    })
+}
+
+#[inline]
+pub(crate) fn gpu_memory() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("KESTREL_GPU_MEMORY")
+            .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("on"));
+        tracing::info!(on, "Kestrel GPU.11 direct geometry and indexed texture batches");
         on
     })
 }

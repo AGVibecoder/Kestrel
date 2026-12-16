@@ -527,6 +527,10 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+pub(crate) fn initial_bytes(src: usize, dst: &mut [u8]) {
+    take(src, dst.as_mut_ptr(), dst.len());
+}
+
 impl Feed {
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
@@ -585,7 +589,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let direct = shadow.direct_first();
+        if !direct && let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -618,6 +623,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         drop(feed);
         drop(made);
         tracing::info!(
+            direct_initial=direct,
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
         );

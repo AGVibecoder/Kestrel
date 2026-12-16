@@ -1,14 +1,26 @@
-# Kestrel 3.5
+# Kestrel 3.6
 
 **[Download Kestrel-Setup.exe for Windows x64](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)**
 
 Close the game and launcher, back up your saves, and install to your existing Kestrel folder to retain your settings. Players need their own game files. The source ZIP is for developers.
 
+## What changed in 3.6
+
+Kestrel 3.6 ships the GPU.11 renderer. It reuses validated resource lists, looks up descriptor offsets by slot and avoids repeated pipeline checks and buffer references on indirect draws. These changes target CPU work in scenes with many draw calls.
+
+**GPU memory** starts on. Use the switch beside **Check for updates** before launching the game. If you see instability or graphical issues, close the game, switch GPU memory off and try the same scene again. Your choice is saved.
+
+- The renderer batches texture work after the world appears and tracks changes to buffer ranges to reduce repeat uploads.
+- The CPU-visible VRAM pool requires an AMD adapter reporting at least 19 GiB of local memory and D3D12 GPU upload heap support. It can write eligible geometry directly into VRAM within the memory budget. Other configurations use the existing upload path for that work. System RAM and VRAM remain separate.
+- The launcher still checks GitHub for updates. GPU.11 in diagnostic messages identifies the renderer revision.
+
+The GPU.11 renderer suite passed 132 tests with 13 skipped. The paired gameplay comparison is pending. No measured FPS improvement or cross-GPU stability result is claimed.
+
 ## Kestrel Preset
 
-Select **Kestrel Preset** in Setup or Settings and confirm your display resolution. It now uses **AMD FSR Balanced**, sharpening **1** and **frame generation off**. Balanced renders at about 58% of each output dimension before upscaling. This trades fine detail for less GPU work. Existing settings are preserved on upgrade. Reselect the preset to apply the change. To keep full resolution with FSR anti-aliasing, choose Native for Upscaler quality.
+Select **Kestrel Preset** in Setup or Settings and confirm your display resolution. It uses **AMD FSR Balanced**, sharpening **1** and **frame generation off**. Balanced renders at about 58% of each output dimension before upscaling. This trades fine detail for less GPU work. Existing settings are preserved on upgrade. Reselect the preset to apply the change. To keep full resolution with FSR anti-aliasing, choose Native for Upscaler quality.
 
-## Changes since 3.1
+## Earlier changes in 3.5
 
 - The renderer reuses unchanged heap range metadata and scratch storage while refreshing buffer contents. Set `KESTREL_HEAP_SNAPSHOT=0` to disable the snapshot cache for comparison.
 - A background worker processes asynchronous saves. Periodic diagnostics use a bounded queue and can drop messages during overload. These changes aim to reduce long frames. City driving performance remains unverified.

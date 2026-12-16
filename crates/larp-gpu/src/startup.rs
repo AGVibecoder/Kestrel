@@ -189,7 +189,12 @@ pub(crate) fn presented() {
     static SAMPLES: OnceLock<Mutex<WorldFrames>> = OnceLock::new();
     let mut frames = SAMPLES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if frames.observe(crate::draw::drawn()) {
-        READY.call_once(|| tracing::info!("kestrel startup: gameplay presented"));
+        READY.call_once(|| {
+            tracing::info!("kestrel startup: gameplay presented");
+            crate::heap_history::presented();
+            crate::gpu8::arm();
+            crate::gpu10::presented();
+        });
     }
 }
 
