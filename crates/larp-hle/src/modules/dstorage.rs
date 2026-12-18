@@ -29,7 +29,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -158,7 +158,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), Arc::new(File { file, id }));
     put(out, file)
 }
 
@@ -291,8 +291,8 @@ struct File {
 
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
-    add_ref_instance::<File> as *const (),
-    release::<File> as *const (),
+    add_ref_instance::<Arc<File>> as *const (),
+    release::<Arc<File>> as *const (),
     missing::<3> as *const (),
     missing::<4> as *const (),
     missing::<5> as *const (),
@@ -394,7 +394,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRead, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -413,7 +413,7 @@ unsafe impl Send for Lane {}
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRead,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -517,6 +517,9 @@ fn work(scheduler: &'static Scheduler) {
             larp_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        // Drop the file handle outside the scheduler lock so closing a handle
+        // never stalls other streaming workers during fast-drive / zone changes.
+        drop(job.request.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -678,13 +681,23 @@ fn close_lane(id: u64) {
     lane.closed = true;
     // Keep references until outstanding writes have stopped. A poller may
     // release destination memory as soon as its status leaves E_PENDING.
-    for command in lane.unsubmitted.drain(..) {
+    let unsubmitted = std::mem::take(&mut lane.unsubmitted);
+    let reads = std::mem::take(&mut lane.reads);
+    for command in &unsubmitted {
+        if let Command::Read(r, _) = command {
+            destinations.remove(r.address_destination());
+        }
+    }
+    for (_, r, _, _) in &reads {
+        destinations.remove(r.address_destination());
+    }
+    let mut dropped_commands = Vec::new();
+    for command in unsubmitted {
         match command {
-            Command::Read(r, _) => destinations.remove(r.address_destination()),
+            Command::Read(r, d) => dropped_commands.push((r, d)),
             Command::Status(status) => lane.cancelled.push(status),
         }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
     lane.cancelled.extend(lane.statuses.drain(..).map(|(_, status)| status));
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -692,12 +705,17 @@ fn close_lane(id: u64) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
-    if let Some(lane) = lanes.lanes.remove(&id) {
+    let removed = lanes.lanes.remove(&id);
+    scheduler.finished.notify_all();
+    drop(lanes);
+    // Drop file handles and unsubmitted reads outside the scheduler lock.
+    drop(dropped_commands);
+    drop(reads);
+    if let Some(lane) = removed {
         for status in lane.cancelled {
             status.cancel();
         }
     }
-    scheduler.finished.notify_all();
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -756,6 +774,21 @@ const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // The title's packages need neither, so requests with them fail.
 
+/// A queued DirectStorage read carrying an `Arc<File>` hold so file reads
+/// remain valid even if the title releases the COM handle, and handles can be
+/// dropped outside the scheduler mutex.
+struct QueuedRead {
+    request: Request,
+    file: Option<Arc<File>>,
+}
+
+impl std::ops::Deref for QueuedRead {
+    type Target = Request;
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
 enum Command {
     /// A read, with where its address destination lies, asked at its
     /// enqueue (`larp_gpu::mips::destination`; none for page
@@ -763,7 +796,7 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRead, Option<Destination>),
     Status(Status),
 }
 
@@ -802,7 +835,11 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    let file = (request.options & MEMORY_SOURCE == 0 && !request.source.is_null()).then(|| {
+        // SAFETY: a file object of ours, which the title holds through this call.
+        unsafe { &*request.source.cast::<Instance<Arc<File>>>() }.state.clone()
+    });
+    queue(this, Command::Read(QueuedRead { request, file }, into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -930,7 +967,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &QueuedRead, into: Option<&Destination>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -991,7 +1028,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let wanted = store::wanted(request, request.file.as_ref().and_then(|f| f.id.as_ref()));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
@@ -1034,22 +1071,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     Ok(Served::Decoded)
 }
 
-/// The store's name for a request's file (none for a memory source).
-fn file_id(request: &Request) -> Option<&store::FileId> {
-    if request.options & MEMORY_SOURCE != 0 {
-        return None;
-    }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
-    unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .id
-        .as_ref()
-}
-
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &QueuedRead, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1148,7 +1172,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &QueuedRead) -> Result<Cow<'static, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -1162,21 +1186,18 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(request: &QueuedRead, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_from(request: &QueuedRead, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &request.file.as_ref().ok_or(E_INVALIDARG)?.file;
     let mut done = 0;
     loop {
         if done == out.len() {
@@ -1294,7 +1315,7 @@ mod queue_tests {
                 source: std::ptr::null(), offset: 0, source_size: 32, intermediate_size: 0,
                 tag: 0, name: std::ptr::null(),
             };
-            lane.unsubmitted.push(Command::Read(request, None));
+            lane.unsubmitted.push(Command::Read(QueuedRead { request, file: None }, None));
             lanes.lanes.insert(id, lane);
             lanes.submit(id);
         }

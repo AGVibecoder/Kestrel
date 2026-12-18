@@ -979,7 +979,7 @@ unsafe impl Send for Structure {}
 /// title allocates, a title address of streamed memory for a prebuilt one (the two never meet:
 /// [`structure_buffer`]). A range of streamed memory taken back finds the prebuilt structures
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
-static MAP: Mutex<Option<BTreeMap<u64, Structure>>> = Mutex::new(None);
+static MAP: std::sync::RwLock<Option<BTreeMap<u64, Structure>>> = std::sync::RwLock::new(None);
 
 /// The last answer of each post-build slot of the title's staging buffer (its
 /// address): the layer buffer holding the compacted size and where in its mapping. The title
@@ -1005,8 +1005,12 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
     true
 }
 
-fn map() -> std::sync::MutexGuard<'static, Option<BTreeMap<u64, Structure>>> {
-    MAP.lock().unwrap_or_else(|e| e.into_inner())
+fn map() -> std::sync::RwLockWriteGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    MAP.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Structure>>> {
+    MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Changes of what a top level's instance pass reads of the bottom levels in [`MAP`] (their
@@ -1036,7 +1040,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        bottom_changed(at);
     }
 }
 
@@ -1044,9 +1048,116 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        bottom_changed(at);
     }
     old
+}
+
+/// The live table remade a 4 MiB page of title addresses at a time, only the
+/// pages whose bottom levels changed (`LARP_RT_LIVE_CHUNKED=0` disables it).
+/// Adapted from LarpCeption v2 (`a521335`, Wave 7) via Delusion 2.0.0 and
+/// larp frontier (GPL-3.0-or-later): during fast streaming/driving, rebuilding
+/// only dirty 4 MiB pages avoids cloning and sorting every live BLAS in the
+/// world on every single bottom-level insert/eviction.
+const LIVE_PAGE: u64 = 4 << 20;
+static LIVE_DIRTY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn incremental_live() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_LIVE_CHUNKED")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "host ray tracing: the live table remade by 4 MiB pages of changed bottom levels (LARP_RT_LIVE_CHUNKED)"
+        );
+        on
+    })
+}
+
+/// A bottom level at `address` came, went or changed (its caller holds the map).
+fn bottom_changed(address: u64) {
+    if incremental_live() {
+        LIVE_DIRTY.lock().unwrap_or_else(|e| e.into_inner()).insert(address / LIVE_PAGE);
+    }
+    BOTTOMS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One 4 MiB title-address page of [`Live`] ([`incremental_live`]).
+struct LivePage {
+    table: Vec<u64>,
+    offsets: Vec<u32>,
+    holds: Arc<Holds>,
+    ranges: Vec<Arc<Range>>,
+}
+
+fn collect_page<'a>(entries: impl Iterator<Item = (&'a u64, &'a Structure)>) -> LivePage {
+    let (mut table, mut offsets, mut buffers, mut leases, mut spans, mut ranges) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (&address, structure) in entries.filter(|(_, structure)| !structure.top) {
+        table.extend([address, structure.gpu]);
+        offsets.push(structure.range.as_ref().map_or(NONE, |range| range.at as u32));
+        buffers.push(structure.resource.clone());
+        leases.extend(structure.lease.iter().cloned());
+        spans.extend(structure.span.iter().cloned());
+        ranges.extend(structure.range.iter().cloned());
+    }
+    buffers.sort_unstable_by_key(|resource: &ID3D12Resource| resource.as_raw() as usize);
+    buffers.dedup_by_key(|resource| resource.as_raw() as usize);
+    LivePage {
+        table,
+        offsets,
+        holds: Arc::new(Holds { buffers, leases, spans, pages: Vec::new() }),
+        ranges,
+    }
+}
+
+/// [`live`] by 4 MiB pages ([`incremental_live`]).
+fn live_by_pages(kept: &mut Option<(u64, Arc<Live>)>) -> Arc<Live> {
+    let (at, pages) = {
+        let m = map_read();
+        let at = BOTTOMS.load(Ordering::Relaxed);
+        if let Some((made_at, live)) = kept.as_ref()
+            && *made_at == at
+        {
+            return live.clone();
+        }
+        let mut dirty = std::mem::take(&mut *LIVE_DIRTY.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut pages = kept.as_ref().map(|(_, live)| live.pages.clone()).unwrap_or_default();
+        if let Some(m) = m.as_ref() {
+            if kept.as_ref().is_none_or(|(_, live)| live.pages.is_empty() && !live.table.is_empty()) {
+                pages.clear();
+                dirty.extend(m.keys().map(|address| address / LIVE_PAGE));
+            }
+            for id in dirty {
+                let first = id * LIVE_PAGE;
+                let page = collect_page(m.range(first..=first.saturating_add(LIVE_PAGE - 1)));
+                if page.table.is_empty() {
+                    pages.remove(&id);
+                } else {
+                    pages.insert(id, Arc::new(page));
+                }
+            }
+        } else {
+            pages.clear();
+        }
+        (at, pages)
+    };
+    let live = Arc::new(Live {
+        table: pages.values().flat_map(|page| page.table.iter().copied()).collect(),
+        offsets: pages.values().flat_map(|page| page.offsets.iter().copied()).collect(),
+        ranges: Arc::new(pages.values().flat_map(|page| page.ranges.iter().cloned()).collect()),
+        holds: Arc::new(Holds {
+            buffers: Vec::new(),
+            leases: Vec::new(),
+            spans: Vec::new(),
+            pages: pages.values().map(|page| page.holds.clone()).collect(),
+        }),
+        pages,
+    });
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    *kept = Some((at, live.clone()));
+    live
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
@@ -1059,6 +1170,8 @@ struct Live {
     offsets: Vec<u32>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
+    /// By 4 MiB page of title addresses, with [`incremental_live`] (else empty).
+    pages: BTreeMap<u64, Arc<LivePage>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Live {}
@@ -1075,9 +1188,12 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if incremental_live() {
+        return live_by_pages(&mut kept);
+    }
     #[allow(clippy::type_complexity)]
     let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
-        let m = map();
+        let m = map_read();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
@@ -1105,7 +1221,8 @@ fn live() -> Arc<Live> {
         table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
         offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
         ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, pages: Vec::new() }),
+        pages: BTreeMap::new(),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));
@@ -1126,6 +1243,9 @@ struct Holds {
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    /// The pages' holds, with [`incremental_live`].
+    #[allow(dead_code)]
+    pages: Vec<Arc<Holds>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1242,7 +1362,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     };
     let pool = ready.copies.gpu;
     if let Some(title) = title
-        && let Some(s) = map().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
+        && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
         list.keep(&s.resource);
         keep_span(list, &s.span);
@@ -1323,6 +1443,24 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
 ///
 /// A slab whose last range is given back leaves [`SLABS`] and its buffer is let go once the
 /// submissions in flight have run (`crate::host::retire`).
+/// Whether an overlapping acceleration-structure copy goes through a temporary
+/// [`Lease`] (`LARP_RT_COPY_DISJOINT=0` disables it).
+fn copy_disjoint() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_COPY_DISJOINT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Structure copies whose source and destination overlapped, routed through a lease.
+static C_OVERLAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether two card address ranges overlap (empty ones never do).
+fn overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a_len != 0 && b_len != 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+}
+
 struct Lease {
     slab: u64,
     at: u64,
@@ -1919,7 +2057,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     }
-    if let Some(m) = map().as_ref() {
+    if let Some(m) = map_read().as_ref() {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
                 list.keep(&s.resource);
@@ -2107,7 +2245,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // it allocated at the compacted size. An update with no structure to update is made
             // a full build ([`record_jobs`]) and needs a full build's.
             let standing = (job.flags & 0x20 != 0)
-                .then(|| map().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
@@ -2218,7 +2356,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         .collect();
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
-    let over = map().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
+    let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
@@ -2257,7 +2395,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     }
     // The compacted size when this copy compacts, read once (the card writes it), and the
     // bytes the copy needs: the map is not held over the title's arena entries ([`placed`]).
-    let sized = map().as_ref().and_then(|m| m.get(&source)).map(|from| {
+    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
                 if !from.compactable {
@@ -2290,7 +2428,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (from_gpu, from_size, top, holds) = (from.gpu, from.size, from.top, from.holds.clone());
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2339,7 +2477,17 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             crate::barriers::flush(l);
             false
         };
-        // SAFETY: an open list; both structures live while the list holds them.
+        let staging = if copy_disjoint() && overlaps(from_gpu, from_size, gpu, size) {
+            let Some(lease) = Lease::take(size.max(from_size)) else {
+                gone(m, dest);
+                return;
+            };
+            C_OVERLAPPED.fetch_add(1, Ordering::Relaxed);
+            Some(lease)
+        } else {
+            None
+        };
+        // SAFETY: an open list; both structures (and the lease) live while the list holds them.
         unsafe {
             if narrow_barriers_on() {
                 if !compact_overlap {
@@ -2358,7 +2506,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             } else {
                 l4.ResourceBarrier(&[uav_barrier()]);
             }
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            if let Some(lease) = &staging {
+                l4.CopyRaytracingAccelerationStructure(lease.gpu, from_gpu, how);
+                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.CopyRaytracingAccelerationStructure(
+                    gpu,
+                    lease.gpu,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+            } else {
+                l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+            }
+        }
+        if let Some(lease) = staging {
+            l.hold(Box::new(lease));
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -2695,6 +2856,133 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+// Build preferences adapted from larp-more-better v0.2.5 / larp frontier
+// (GPL-3.0-or-later), applied in `host_inputs` so prebuild sizing and actual
+// build always agree:
+//   LARP_RT_FAST_BUILD = tlas (default) | dynamic | off
+//   LARP_RT_FAST_TRACE = off (default) | blas | all
+//   LARP_RT_STATIC_FAST_TRACE = 0 (default) | 1
+const RT_ALLOW_UPDATE: u32 = 0x01;
+const RT_PREFER_FAST_TRACE: u32 = 0x04;
+const RT_PREFER_FAST_BUILD: u32 = 0x08;
+const RT_PERFORM_UPDATE: u32 = 0x20;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastTrace {
+    Off,
+    Blas,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastBuild {
+    Off,
+    Tlas,
+    Dynamic,
+}
+
+fn rt_prefs() -> (FastTrace, FastBuild, bool) {
+    static PREFS: OnceLock<(FastTrace, FastBuild, bool)> = OnceLock::new();
+    *PREFS.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        let trace = match var("LARP_RT_FAST_TRACE").as_str() {
+            "blas" => FastTrace::Blas,
+            "all" => FastTrace::All,
+            _ => FastTrace::Off,
+        };
+        let build = match var("LARP_RT_FAST_BUILD").as_str() {
+            "0" | "off" | "false" | "no" => FastBuild::Off,
+            "dynamic" => FastBuild::Dynamic,
+            "tlas" | "1" | "on" | "true" | "yes" | "" => FastBuild::Tlas,
+            _ => FastBuild::Tlas,
+        };
+        let static_trace = matches!(var("LARP_RT_STATIC_FAST_TRACE").as_str(), "1" | "on" | "true" | "yes");
+        tracing::info!(
+            ?trace,
+            ?build,
+            static_trace,
+            "host ray tracing: build preferences (LARP_RT_FAST_TRACE, LARP_RT_FAST_BUILD, LARP_RT_STATIC_FAST_TRACE)"
+        );
+        (trace, build, static_trace)
+    })
+}
+
+fn rt_build_flags(top: bool, flags: u32) -> u32 {
+    let (trace, build, static_trace) = rt_prefs();
+    rt_flags_with(trace, build, static_trace, top, flags)
+}
+
+fn rt_flags_with(trace: FastTrace, build: FastBuild, static_trace: bool, top: bool, flags: u32) -> u32 {
+    let updatable = flags & (RT_ALLOW_UPDATE | RT_PERFORM_UPDATE) != 0;
+    let fast_trace = |f: u32| (f | RT_PREFER_FAST_TRACE) & !RT_PREFER_FAST_BUILD;
+    match trace {
+        FastTrace::All => return fast_trace(flags),
+        FastTrace::Blas => return if !top && !updatable { fast_trace(flags) } else { flags },
+        FastTrace::Off => {}
+    }
+    let promote = match build {
+        FastBuild::Off => false,
+        FastBuild::Tlas => top,
+        FastBuild::Dynamic => top || updatable,
+    };
+    let flags = if promote { (flags & !RT_PREFER_FAST_TRACE) | RT_PREFER_FAST_BUILD } else { flags };
+    if static_trace && !top && !updatable && flags & RT_PREFER_FAST_BUILD != 0 {
+        fast_trace(flags)
+    } else {
+        flags
+    }
+}
+
+#[cfg(test)]
+mod build_pref_tests {
+    use super::*;
+
+    #[test]
+    fn off_keeps_the_titles_flags() {
+        for f in [0, RT_ALLOW_UPDATE, RT_PREFER_FAST_BUILD, RT_PREFER_FAST_TRACE | RT_ALLOW_UPDATE] {
+            for top in [false, true] {
+                assert_eq!(rt_flags_with(FastTrace::Off, FastBuild::Off, false, top, f), f);
+            }
+        }
+    }
+
+    #[test]
+    fn tlas_fast_build_only_top_levels() {
+        assert_eq!(
+            rt_flags_with(FastTrace::Off, FastBuild::Tlas, false, true, RT_PREFER_FAST_TRACE),
+            RT_PREFER_FAST_BUILD
+        );
+        assert_eq!(
+            rt_flags_with(FastTrace::Off, FastBuild::Tlas, false, false, RT_PREFER_FAST_TRACE),
+            RT_PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            rt_flags_with(FastTrace::Off, FastBuild::Dynamic, false, false, RT_ALLOW_UPDATE),
+            RT_ALLOW_UPDATE | RT_PREFER_FAST_BUILD
+        );
+    }
+
+    #[test]
+    fn fast_trace_wins_and_static_trace_only_built_once_bottoms() {
+        assert_eq!(
+            rt_flags_with(FastTrace::All, FastBuild::Tlas, false, true, RT_PREFER_FAST_BUILD),
+            RT_PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            rt_flags_with(FastTrace::Blas, FastBuild::Off, false, false, RT_ALLOW_UPDATE),
+            RT_ALLOW_UPDATE
+        );
+        assert_eq!(
+            rt_flags_with(FastTrace::Off, FastBuild::Off, true, false, RT_PREFER_FAST_BUILD),
+            RT_PREFER_FAST_TRACE
+        );
+        assert_eq!(
+            rt_flags_with(FastTrace::Off, FastBuild::Off, true, true, RT_PREFER_FAST_BUILD),
+            RT_PREFER_FAST_BUILD
+        );
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2710,7 +2998,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(rt_build_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -4984,7 +5272,7 @@ pub(crate) fn report(frames: f64) {
         );
         return;
     };
-    let (alive, bytes, tops) = map().as_ref().map_or((0, 0, 0), |m| {
+    let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
     });
     let refused: Vec<String> = Refusal::ALL

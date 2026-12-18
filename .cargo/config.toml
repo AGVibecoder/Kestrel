@@ -1,6 +1,11 @@
 [build]
 rustflags = []
 
+[target.x86_64-pc-windows-msvc]
+# x86-64-v3 (AVX2, BMI2, FMA, POPCNT, LZCNT): every CPU capable of running the
+# Xbox Series AVX2 title code supports it.
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
 [env]
 # Tracy's client (`larp-tracy`, feature `tracy`) without call stacks: the
 # layer asks for none, and on Windows their set-up loads every module's

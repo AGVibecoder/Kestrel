@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v3.7.1";
+        public const string Version = "v3.7.2";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 

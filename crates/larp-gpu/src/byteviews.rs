@@ -38,6 +38,9 @@ const DEVICE15: GUID = GUID::from_u128(0x76cff76f_1e9b_4450_8cdc_34f1af788e5b);
 const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
 /// `D3D12_SRV_DIMENSION_BUFFER_BYTE_OFFSET`.
 const BYTE_OFFSET: D3D12_SRV_DIMENSION = D3D12_SRV_DIMENSION(12);
+/// Highest byte end Microsoft's `CreateShaderResourceView` accepts by element
+/// (ending at `0xFFFF_FFC0` is accepted; `0xFFFF_FFF0` removes the device).
+const LIMIT: u64 = 0xFFFF_FFC0;
 
 /// `D3D12_SHADER_RESOURCE_VIEW_DESC` with its `D3D12_BUFFER_SRV_BYTE_OFFSET`.
 #[repr(C)]
@@ -111,6 +114,17 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// `LARP_BYTEVIEW_PLAIN=0` disables using plain `CreateShaderResourceView`
+/// for buffer views whose byte range fits within `LIMIT` (4 GiB).
+/// Adapted from SFL-Larp v1.0.0 (skodar, GPL-3.0-or-later) via larp frontier.
+fn byteview_plain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BYTEVIEW_PLAIN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
@@ -123,7 +137,12 @@ pub(crate) fn srv(
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+    let plain = byteview_plain_on() && element > 0 && {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        (view.FirstElement + u64::from(view.NumElements)).saturating_mul(element) <= LIMIT
+    };
+    let Some(by_offset) = by_offset(device).filter(|_| element > 0 && !plain) else {
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");

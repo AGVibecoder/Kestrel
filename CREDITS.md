@@ -81,3 +81,11 @@ Kestrel 3.2 adapts radar detection, viewport and scissor mapping from [LarpCity 
 ## Thanos
 
 Credit to **TheDoc and the Thanos Larp (`thanos-larp` / Thanos Doomsday)** project (`GPL-3.0-or-later`) for earlier work, optimizations, and fixes referenced and adapted in earlier Kestrel builds.
+
+## Kestrel 3.7.2
+
+Adapted under `GPL-3.0-or-later` from **larp frontier** (cuddlyblanket) and its credited upstreams:
+- **LarpCeption v2 (REA)** and **Delusion 2.0.0 (DelusionalWizard)**: incremental 4 MiB chunked ray-tracing BLAS live table (`LARP_RT_LIVE_CHUNKED`), disjoint DXR compaction copy staging (`LARP_RT_COPY_DISJOINT`), command allocator trimming (`LARP_ALLOCATOR_TRIM`), and `dstorage` `Arc<File>` handle release outside the scheduler lock.
+- **larp-more-better**: ray-tracing build preference switches (`LARP_RT_FAST_BUILD`, `LARP_RT_FAST_TRACE`, `LARP_RT_STATIC_FAST_TRACE`).
+- **SFL-Larp (skodar)**: plain `CreateShaderResourceView` fast-path (`LARP_BYTEVIEW_PLAIN`).
+- **larp frontier**: `x86-64-v3` release code generation target.

@@ -58,6 +58,8 @@ struct State {
     taken: bool,
     /// The last frame a list was opened on it, for the counts.
     frame: u64,
+    /// Lists recorded on it since its last reset ([`trim_on`]'s spike check).
+    lists_since_reset: u32,
 }
 
 impl Drop for Pooled {
@@ -104,8 +106,32 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
+/// `LARP_ALLOCATOR_TRIM=0` disables releasing spiked (`> SPIKE_LISTS`) and
+/// surplus (`>= FREE_CAP`) command allocators on reset. Adapted from
+/// LarpCeption v2 (Wave 5A-1, REA, GPL-3.0-or-later) via larp frontier:
+/// releases memory grown during loading/streaming spikes without thrashing.
+fn trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_ALLOCATOR_TRIM")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if on {
+            tracing::info!(
+                spike_lists = SPIKE_LISTS,
+                free_cap = FREE_CAP,
+                "command allocators: spiked and surplus ones released (LARP_ALLOCATOR_TRIM)"
+            );
+        }
+        on
+    })
+}
+const SPIKE_LISTS: u32 = 512;
+const FREE_CAP: usize = 96;
+
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// With [`trim_on`], a spiked allocator or one past [`FREE_CAP`] is dropped
+/// outside [`FREE`]'s lock so the driver can reclaim peak memory.
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
@@ -114,7 +140,23 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let spiked = {
+        let mut s = lock(&pooled);
+        let n = s.lists_since_reset;
+        s.lists_since_reset = 0;
+        n > SPIKE_LISTS
+    };
+    if trim_on() && spiked {
+        drop(pooled);
+        return;
+    }
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if trim_on() && free[kind].len() >= FREE_CAP {
+        drop(free);
+        drop(pooled);
+        return;
+    }
+    free[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -194,6 +236,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     state.recording = true;
     state.leases += 1;
+    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);
