@@ -77,3 +77,7 @@ YouTube streams remain hosted by their respective publishers. Artist credits app
   view's, whose body keeps the nearest front face) is ours.
 
 Kestrel 3.2 adapts radar detection, viewport and scissor mapping from [LarpCity AMD 1.3.1](https://github.com/larpcity/larp/tree/87f901788e88df0760a3dc486fed022a2755e2e5/crates/larp-gpu/src), GPL-3.0-or-later. Kestrel adds user-selected safe margins.
+
+## Thanos
+
+Credit to **TheDoc and the Thanos Larp (`thanos-larp` / Thanos Doomsday)** project (`GPL-3.0-or-later`) for earlier work, optimizations, and fixes referenced and adapted in earlier Kestrel builds.
