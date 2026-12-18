@@ -5,7 +5,7 @@
 #ifdef LocalGraphics
 #define Product "Kestrel Graphics Local"
 #else
-#define Product "Kestrel 3.6"
+#define Product "Kestrel 3.7.1"
 #endif
 #define Publisher "AGVibecoder"
 #define Url "https://github.com/AGVibecoder/Kestrel"
@@ -54,6 +54,12 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+; The launcher links the files listed in bin\OptiScalerRuntime\shared.txt
+; into that folder on the first OptiScaler launch; the uninstaller did not
+; install them, so it removes them by name.
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\bin\OptiScalerRuntime"
 
 [Icons]
 Name: "{autoprograms}\{#Product}"; Filename: "{app}\Kestrel Launcher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\launcher.ico"

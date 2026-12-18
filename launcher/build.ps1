@@ -4,8 +4,16 @@ $refs=@("/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll","/r:$
 $refs += @("/r:$fw\System.IO.Compression.dll","/r:$fw\Microsoft.CSharp.dll","/r:$fw\System.Web.Extensions.dll","/resource:amd-library.txt,amd-library.txt")
 Set-Location $l
 $tables = Get-ChildItem -File ..\tools\atlas\tables -ErrorAction Stop
-$refs += @($tables | ForEach-Object { "/resource:$($_.FullName),atlas-table.$($_.Name)" })
 New-Item -ItemType Directory -Force out | Out-Null
+# Embed the Atlas tables gzipped; SeedAtlasTables unpacks them when chunk streaming is on.
+New-Item -ItemType Directory -Force out\atlas | Out-Null
+foreach ($t in $tables) {
+    $gz = Join-Path (Resolve-Path out\atlas) "$($t.Name).gz"
+    $in = [IO.File]::OpenRead($t.FullName); $out = [IO.File]::Create($gz)
+    $zip = New-Object IO.Compression.GZipStream($out, [IO.Compression.CompressionLevel]::Optimal)
+    try { $in.CopyTo($zip) } finally { $zip.Dispose(); $out.Dispose(); $in.Dispose() }
+    $refs += "/resource:$gz,atlas-table.$($t.Name).gz"
+}
 $ErrorActionPreference = "Stop"
 & "$l/restore-player.ps1"
 $refs += @("/r:out/Microsoft.Web.WebView2.Core.dll","/r:out/Microsoft.Web.WebView2.Wpf.dll")

@@ -32,27 +32,52 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+fn parse_clamped_nits(raw: Option<&str>, lo: f32, hi: f32) -> Option<f32> {
+    raw?.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(lo, hi))
+}
+
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
+        let raw = std::env::var("LARP_HDR_PAPER_WHITE")
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+            .ok();
+        parse_clamped_nits(raw.as_deref(), 80.0, 500.0).unwrap_or(150.0)
     })
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    // Enumerate all adapters and outputs instead of only (0, 0) so multi-GPU
+    // and multi-monitor systems still detect an HDR10 display on a secondary
+    // monitor or discrete GPU.
+    // SAFETY: standard DXGI factory/adapter/output enumeration.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        let mut fallback: Option<DXGI_OUTPUT_DESC1> = None;
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+            let mut output_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                output_idx += 1;
+                if let Ok(output6) = output.cast::<IDXGIOutput6>()
+                    && let Ok(desc) = output6.GetDesc1()
+                {
+                    if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                        return Some(desc);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(desc);
+                    }
+                }
+            }
+        }
+        fallback
     }
 }
 
@@ -82,12 +107,10 @@ pub fn display_info() -> Option<[f32; 3]> {
             );
             return None;
         }
-        let override_max = std::env::var("LARP_HDR_MAX_NITS")
+        let raw_max = std::env::var("LARP_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|n| n.is_finite())
-            .map(|n| n.clamp(200.0, 10_000.0));
+            .ok();
+        let override_max = parse_clamped_nits(raw_max.as_deref(), 200.0, 10_000.0);
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {
@@ -128,5 +151,20 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_nits_controls_validate_and_clamp() {
+        assert_eq!(parse_clamped_nits(Some("200"), 80.0, 500.0), Some(200.0));
+        assert_eq!(parse_clamped_nits(Some("10"), 80.0, 500.0), Some(80.0));
+        assert_eq!(parse_clamped_nits(Some("9999"), 80.0, 500.0), Some(500.0));
+        assert_eq!(parse_clamped_nits(Some("NaN"), 80.0, 500.0), None);
+        assert_eq!(parse_clamped_nits(Some("inf"), 200.0, 10_000.0), None);
+        assert_eq!(parse_clamped_nits(Some("1200"), 200.0, 10_000.0), Some(1200.0));
     }
 }

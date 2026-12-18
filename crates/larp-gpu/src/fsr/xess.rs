@@ -116,6 +116,7 @@ pub(super) struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        ACTIVE.store(0, Relaxed);
         // SAFETY: the command list retains the parent runtime through GPU completion.
         unsafe {
             (self.api.destroy)(self.handle);
@@ -148,6 +149,7 @@ impl Session {
         match result {
             Ok(s) => Some(s),
             Err(reason) => {
+                ACTIVE.store(0, Relaxed);
                 tracing::warn!(%reason,"XeSS unavailable, using AMD FSR");
                 None
             }

@@ -51,10 +51,15 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+/// Cooldown before retrying `CreateHeap` after a transient allocation refusal
+/// (#19). Cleared immediately when `put_back` releases a heap or frees space.
+const HEAP_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
@@ -106,18 +111,48 @@ impl Heap {
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    /// Backoff deadline after a transient `CreateHeap` failure; cleared early
+    /// when `put_back` frees space or releases a heap (#19).
+    refused_until: Option<Instant>,
+    /// Logged once on first refusal so steady-state logs stay quiet.
+    refused_logged: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
+impl Pool {
+    fn is_refused(&mut self, now: Instant) -> bool {
+        match self.refused_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                self.refused_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn note_refused(&mut self, now: Instant) -> bool {
+        self.refused_until = Some(now + HEAP_RETRY_BACKOFF);
+        let first = !self.refused_logged;
+        self.refused_logged = true;
+        first
+    }
+
+    fn note_recovered(&mut self) -> bool {
+        self.refused_until = None;
+        let was_refused = self.refused_logged;
+        self.refused_logged = false;
+        was_refused
+    }
+}
+
 static POOLS: Mutex<[Pool; 5]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused_until: None, refused_logged: false },
+    Pool { heaps: Vec::new(), refused_until: None, refused_logged: false },
+    Pool { heaps: Vec::new(), refused_until: None, refused_logged: false },
+    Pool { heaps: Vec::new(), refused_until: None, refused_logged: false },
+    Pool { heaps: Vec::new(), refused_until: None, refused_logged: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -166,7 +201,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
+        if pool.is_refused(Instant::now()) {
             return None;
         }
     }
@@ -194,9 +229,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if pool.note_refused(Instant::now()) {
+            tracing::warn!(
+                kind = kind as usize,
+                retry_secs = HEAP_RETRY_BACKOFF.as_secs(),
+                "no heap for placed buffers: falling back to committed buffers until memory frees or cooldown expires"
+            );
         }
         return None;
     };
@@ -211,6 +249,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    if pool.note_recovered() {
+        tracing::info!(kind = kind as usize, "placed buffer heap pool recovered after transient refusal");
+    }
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -253,6 +294,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+            // Releasing an entire 128 MiB heap frees backing memory immediately;
+            // allow future CreateHeap retries without waiting out the backoff.
+            pool.refused_until = None;
             pool.heaps[heap].take()
         } else {
             None
@@ -466,4 +510,22 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_refusal_backs_off_and_recovers() {
+        let mut pool = Pool::default();
+        let t0 = Instant::now();
+        assert!(!pool.is_refused(t0));
+        assert!(pool.note_refused(t0));
+        assert!(!pool.note_refused(t0));
+        assert!(pool.is_refused(t0 + Duration::from_secs(1)));
+        assert!(!pool.is_refused(t0 + HEAP_RETRY_BACKOFF));
+        assert!(pool.note_recovered());
+        assert!(!pool.note_recovered());
+    }
 }

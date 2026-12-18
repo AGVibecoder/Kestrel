@@ -121,17 +121,19 @@ impl Staging {
     /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
     /// `len`): never for the `len` of the [`Want`] it was made for. The
     /// caller drops it with its lock let go.
-    pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
+    pub(crate) fn cut_with(&mut self, len: u64, mut made: Made) -> Result<Piece, Made> {
         if made.own {
             if made.len < len {
                 return Err(made);
             }
-            return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+            let buffer = made.buffer.take().expect("live Made holds a buffer");
+            return Ok(Piece { buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
-        self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
+        let buffer = made.buffer.take().expect("live Made holds a buffer");
+        self.arenas.push(Arena { buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
         let piece = len.max(1).next_multiple_of(16);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > arena_bytes()) {
             self.current = Some(self.arenas.len() - 1);
@@ -240,17 +242,57 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
+/// Maximum unused full arenas cached for instant zero-allocation reuse (#18)
+/// when competing producers drop a surplus `Made` arena after `cut_from`.
+const MAX_SPARE_ARENAS: usize = 2;
+
+struct SpareArena {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    len: u64,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded and `data` is the persistent CPU
+// mapping of an idle, unreferenced upload arena.
+unsafe impl Send for SpareArena {}
+
+static SPARE_ARENAS: std::sync::Mutex<Vec<SpareArena>> = std::sync::Mutex::new(Vec::new());
+
+fn take_spare_arena(bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let mut spares = SPARE_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = spares.iter().rposition(|s| s.len == bytes)?;
+    let spare = spares.swap_remove(pos);
+    Some((spare.buffer, spare.data))
+}
+
+fn return_spare_arena(buffer: ID3D12Resource, data: *mut u8, len: u64) {
+    if len != arena_bytes() {
+        return;
+    }
+    let mut spares = SPARE_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if spares.len() < MAX_SPARE_ARENAS {
+        spares.push(SpareArena { buffer, data, len });
+    }
+}
+
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
-        let host = host()?;
         let bytes = if self.own { self.len } else { arena_bytes() };
+        if !self.own
+            && let Some((buffer, data)) = take_spare_arena(bytes)
+        {
+            return Some(Made { buffer: Some(buffer), data, own: false, len: bytes });
+        }
+        let host = host()?;
         let pooled = crate::xtx::enabled(host);
-        let direct = !pooled && !self.own && (crate::perf_flags::opt_gpu_upload_staging()
-            || (crate::perf_flags::gpu_memory()
-                && crate::cardmem::figures().is_some_and(|f| f.budget >= (12 << 30))
-                && crate::cardmem::may_place(bytes)));
+        let has_vram_headroom = crate::cardmem::figures().is_some_and(|f| f.budget >= (12 << 30))
+            && crate::cardmem::may_place(bytes);
+        let direct = !pooled
+            && !self.own
+            && has_vram_headroom
+            && (crate::perf_flags::opt_gpu_upload_staging() || crate::perf_flags::gpu_memory());
         let (buffer, data) = if pooled {
             crate::xtx::map(host, crate::hostmem::Pool::Upload, bytes)
                 .inspect(|_| { DIRECT.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed); })
@@ -267,16 +309,29 @@ impl Want {
             crate::host::name(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        Some(Made { buffer: Some(buffer), data, own: self.own, len: bytes })
     }
 }
 
 /// Upload memory made for a [`Want`], for [`Staging::cut_with`].
+/// If an unused arena (`!own`) is dropped without being consumed by `cut_with`,
+/// it is recycled into [`SPARE_ARENAS`] up to [`MAX_SPARE_ARENAS`] instead of
+/// immediately freeing and re-allocating on the graphics kernel.
 pub(crate) struct Made {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
     data: *mut u8,
     own: bool,
     len: u64,
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        if !self.own
+            && let Some(buffer) = self.buffer.take()
+        {
+            return_spare_arena(buffer, self.data, self.len);
+        }
+    }
 }
 
 fn reusable(i: usize, current: Option<usize>, idle: bool, sent: u64, finished: u64) -> bool {

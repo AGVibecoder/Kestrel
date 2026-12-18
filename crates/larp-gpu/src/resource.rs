@@ -2240,10 +2240,46 @@ fn host_texture(
     // A texture the title placed ([`placed_host_texture`]): a piece of a
     // heap that stays (`crate::texheap`), not a committed texture of its
     // own, which the title's streaming would make by the thousand a second.
+    // If D3D12MA refuses a placement (e.g. fragmentation or unusual alignment),
+    // fall back to a committed texture rather than leaving the title with no
+    // host texture (#19 / #61).
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
         let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        let texture = match crate::texheap::texture(host, (&raw const d).cast(), state) {
+            Some(t) => t,
+            None => {
+                let mut committed: Option<ID3D12Resource> = None;
+                // SAFETY: `d` matches D3D12_RESOURCE_DESC layout; fallback creation on live device.
+                let fallback = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        (&raw const d).cast(),
+                        state,
+                        clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        &mut committed,
+                    )
+                };
+                match (fallback, committed) {
+                    (Ok(()), Some(t)) => {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::warn!(
+                                desc = ?d,
+                                "placed textures: texheap placement failed, recovered with committed texture (said once)"
+                            );
+                        });
+                        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                        t
+                    }
+                    (err, _) => {
+                        tracing::warn!(error = ?err.err(), desc = ?d, "no host texture (placed + committed fallback failed)");
+                        return None;
+                    }
+                }
+            }
+        };
         name(&texture, false);
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
@@ -3024,12 +3060,14 @@ static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
+#[cfg(feature = "diagnostics")]
 static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Placed textures asked for a second time with other filler words in
 /// their description: each was a second resource and host copy before the
 /// filler was left out of the key ([`texture_at`]).
+#[cfg(feature = "diagnostics")]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// See [`PLACED_TWINS`]. Read by the memory line (`crate::copystat`).
@@ -3176,20 +3214,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
 }
 
 fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
+    #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the diagnostics log: `placed_filler_twins`). Bounded so diagnostics
+    // sessions cannot grow unboundedly, and completely omitted in release builds.
+    #[cfg(feature = "diagnostics")]
     if raw != key {
+        const PLACED_RAW_MAX: usize = 65_536;
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.insert((address, raw)) {
+        if seen.len() < PLACED_RAW_MAX && seen.insert((address, raw)) {
             let others = seen.range((address, [0; 14])..=(address, [u32::MAX; 14])).filter(|(_, r)| {
-                let mut blank = *r;
-                blank[1] = 0;
-                blank[13] = 0;
-                blank == key
+                placed_desc_key(r) == key
             });
             if others.count() > 1 {
                 PLACED_TWINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

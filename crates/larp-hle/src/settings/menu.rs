@@ -201,8 +201,16 @@ pub(super) fn switch_style(s: &mut State) {
 /// Keep F1 independent of renderer resets, boot presets and launcher locks.
 pub(super) fn live_option(s: &State, i: usize) -> bool {
     let o = &s.opts[i];
-    o.env.is_none() && o.def.page == Page::Picture
-        && matches!(o.def.key, "frame_rate" | "first_person" | "gamma" | "exposure")
+    o.env.is_none()
+        && matches!(
+            o.def.key,
+            "frame_rate"
+                | "first_person"
+                | "gamma"
+                | "exposure"
+                | "texture_streaming_quality"
+                | "max_tex_upgrades_per_frame"
+        )
         && matches!(o.when(s.live), When::Now)
 }
 

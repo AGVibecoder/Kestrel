@@ -137,7 +137,10 @@ impl ScatterState {
                 .map_err(|e| format!("create PSO ({e})"))?;
             (root, pso)
         };
-        let (desc_buf, desc_data) = if crate::perf_flags::opt_gpu_upload_staging() {
+        let (desc_buf, desc_data) = if crate::perf_flags::opt_gpu_upload_staging()
+            && crate::cardmem::figures().is_some_and(|f| f.budget >= (12 << 30))
+            && crate::cardmem::may_place(DESC_RING_BYTES as u64)
+        {
             host.card_mapped_buffer(crate::hostmem::Pool::Upload, DESC_RING_BYTES as u64)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::Upload, DESC_RING_BYTES as u64))
         } else {

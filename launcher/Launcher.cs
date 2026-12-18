@@ -31,7 +31,7 @@ namespace GameLauncher
         public const string Exe = "kestrel.exe";
         public const string TitleExe = "game_scarlett_master.exe";
         public const string Repo = "AGVibecoder/Kestrel";
-        public const string Version = "v3.6.0";
+        public const string Version = "v3.7.1";
         public const string AssetName = "Kestrel-Setup.exe";
     }
 
@@ -43,6 +43,81 @@ namespace GameLauncher
             var app = new Application();
             app.ShutdownMode = ShutdownMode.OnMainWindowClose;
             app.Run(new LauncherWindow());
+        }
+    }
+
+    // One open play.log per run. Each line used to open, append to and close
+    // the file (and have it scanned again); now it is one write. Others may
+    // read it meanwhile (the report button, the log ZIP, Notepad).
+    internal sealed class PlayLog
+    {
+        private static readonly Regex Ansi = new Regex(@"\x1b\[[0-9;]*m", RegexOptions.Compiled);
+        private static readonly Regex Count = new Regex(@"\s*\d+\s*/\s*\d+\s*$", RegexOptions.Compiled);
+        private const string Progress = "kestrel preload: ";
+        private readonly object _lock = new object();
+        private StreamWriter _writer;
+        private string _phase;
+        private DateTime _phaseLogged;
+
+        private PlayLog(StreamWriter writer) { _writer = writer; }
+
+        // Null when the file cannot be made: logging never stops a launch.
+        internal static PlayLog Open(string path, string header)
+        {
+            try
+            {
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+                writer.Write(header);
+                return new PlayLog(writer);
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        // Older runtimes (imported builds) still colour their output.
+        internal static string Plain(string line)
+        {
+            return line.IndexOf('\x1b') < 0 ? line : Ansi.Replace(line, "");
+        }
+
+        internal void Line(string line)
+        {
+            if (line == null) return;
+            string plain = Plain(line);
+            lock (_lock)
+            {
+                if (_writer == null || SkipProgress(plain)) return;
+                try { _writer.WriteLine(plain); }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        // The runtime says its preload progress four times a second for the
+        // loading screen; the file keeps each phase's first line and one
+        // every 5 s ("Compiling pipelines 182 / 25124" -> phase "Compiling pipelines").
+        private bool SkipProgress(string plain)
+        {
+            int pos = plain.IndexOf(Progress, StringComparison.Ordinal);
+            if (pos < 0) return false;
+            string phase = Count.Replace(plain.Substring(pos + Progress.Length), "");
+            DateTime now = DateTime.UtcNow;
+            if (phase == _phase && now - _phaseLogged < TimeSpan.FromSeconds(5)) return true;
+            _phase = phase;
+            _phaseLogged = now;
+            return false;
+        }
+
+        internal void Close()
+        {
+            lock (_lock)
+            {
+                if (_writer == null) return;
+                try { _writer.Dispose(); } catch (IOException) { }
+                _writer = null;
+            }
         }
     }
 
@@ -84,6 +159,27 @@ namespace GameLauncher
         private static void Toggle(string key, string label, bool def, string help)
         {
             Add(key, label, Kind.Toggle, def ? "1" : "0", help, C("Off", "0"), C("On", "1"));
+        }
+
+        public static readonly List<string> EngineKeys = new List<string>();
+        private static void AddEngine(string key, string label, string help, params Choice[] choices)
+        {
+            EngineKeys.Add(key);
+            var all = new List<Choice> { G() };
+            all.AddRange(choices);
+            Add(key, label, Kind.Choice, InGame, help + " (saved to settings.ini).", all.ToArray());
+        }
+        private static void AddEngineQuality(string key, string label, string help)
+        {
+            AddEngine(key, label, help, C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
+        }
+        private static void AddEngineSwitch(string key, string label, string help)
+        {
+            AddEngine(key, label, help, C("Off", "off"), C("On", "on"));
+        }
+        private static void AddEngineVals(string key, string label, string help, params string[] vals)
+        {
+            AddEngine(key, label, help, vals.Select(v => C(v)).ToArray());
         }
 
         public static Opt Get(string key) { return ByKey[key]; }
@@ -165,8 +261,18 @@ namespace GameLauncher
             Add("texture_detail", "Texture detail", Kind.Choice, InGame,
                 "Coarser streamed textures save video memory: each level down takes about 3/4 off the nearest textures.",
                 C("Default (set in game)", InGame), C("Full", "full"), C("One level down", "1 level down"), C("Two levels down", "2 levels down"));
+            Add("texture_streaming_quality", "Texture streaming quality", Kind.Choice, "ultra",
+                "How aggressively high-resolution world textures stream in. Ultra reduces pop-in (saved to settings.ini, also live in F1).",
+                G(), C("Low", "low"), C("Medium", "medium"), C("High", "high"), C("Ultra", "ultra"));
+            Add("max_tex_upgrades", "Texture upgrades / frame", Kind.Choice, "5",
+                "Maximum texture detail upgrades the streamer makes per frame. 5 keeps Ultra textures crisp while preventing single-frame streaming hitches (saved to settings.ini, also live in F1).",
+                G(), C("1"), C("2"), C("5"), C("10"), C("20"), C("40"));
             Add("exposure", "Brightness (EV)", Kind.Choice, InGame, "Shifts the picture's exposure.",
                 G(), C("-1.0"), C("-0.75"), C("-0.5"), C("-0.25"), C("0.0"), C("+0.25"), C("+0.5"), C("+0.75"), C("+1.0"));
+            Add("contrast", "Contrast", Kind.Choice, InGame, "Validated picture contrast multiplier (0.75 to 1.25). Works in both SDR and HDR10.",
+                G(), C("0.85"), C("0.90"), C("0.95"), C("1.00"), C("1.05"), C("1.10"), C("1.15"), C("1.20"));
+            Add("saturation", "Saturation", Kind.Choice, InGame, "Validated color saturation multiplier (0.50 to 1.50). Works in both SDR and HDR10.",
+                G(), C("0.75"), C("0.85"), C("0.95"), C("1.00"), C("1.10"), C("1.20"), C("1.30"), C("1.40"));
 
             // Ray tracing & volumetrics
             Toggle("allow_rt", "Ray tracing", true,
@@ -212,6 +318,78 @@ namespace GameLauncher
             Add("neural_follow", "Neural follows motion", Kind.Choice, InGame, "Between refreshes the result follows the scene's motion (off: it trails behind moving things).",
                 G(), C("On", "on"), C("Off", "off"));
 
+            // Engine (all remaining changeable title settings from settings.rs -> settings.ini)
+            // Textures & Distance LOD
+            AddEngineVals("manual_mip_bias", "Texture level bias (mip bias)", "Manual texture mip bias (below 0 sharper, above 0 blurrier).", "-2", "-1", "-0.5", "0", "0.5", "1");
+            AddEngineVals("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale for all textures.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_buildings", "Texture distance, buildings", "Texture detail distance scale for buildings.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_objects", "Texture distance, objects", "Texture detail distance scale for objects.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_hd", "Texture distance, HD models", "Texture detail distance scale for high-detail models.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_orphan_hd", "Texture distance, lone HD", "Texture detail distance scale for high-detail models without a parent.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale for high-detail materials.", "0.0625", "0.125", "0.1875", "0.25", "0.375", "0.5", "1");
+            AddEngineVals("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale for medium-detail materials.", "0.125", "0.25", "0.375", "0.5", "0.75", "1", "2");
+            AddEngineVals("tex_lod_scale_mat_low", "Texture distance, low mat.", "Texture detail distance scale for low-detail materials.", "0.25", "0.5", "0.75", "1", "1.5", "2", "4");
+            AddEngineVals("tex_lod_scale_lod", "Texture distance, distant", "Texture detail distance scale for distant models.", "0.5", "1", "1.5", "2", "3", "4", "8");
+            AddEngineVals("tex_lod_scale_slod1", "Texture distance, far 1", "Texture detail distance scale for far models, level 1.", "1", "2", "3", "4", "6", "8", "16");
+            AddEngineVals("tex_lod_scale_slod2", "Texture distance, far 2", "Texture detail distance scale for far models, level 2.", "2", "4", "6", "8", "12", "16", "32");
+            AddEngineVals("tex_lod_scale_slod3", "Texture distance, far 3", "Texture detail distance scale for far models, level 3.", "4", "8", "12", "16", "24", "32", "64");
+            AddEngineVals("tex_lod_scale_slod4", "Texture distance, far 4", "Texture detail distance scale for far models, level 4.", "8", "16", "24", "32", "48", "64", "128");
+            AddEngineQuality("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.");
+            AddEngineQuality("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.");
+            AddEngineQuality("weapon_max_texture_quality", "Weapon texture limit", "Highest texture quality of weapons.");
+            AddEngineVals("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures as a power-of-two shift down.", "0", "1", "2", "3");
+            // Shadows
+            AddEngineQuality("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.");
+            AddEngineQuality("shadow_soft_shadows", "Soft shadows", "Quality of soft shadows.");
+            AddEngineVals("directional_screen_space_shadow_quality", "Sun screen-space shadows", "Quality of the sun's screen-space shadows.", "0", "1", "2", "3");
+            AddEngineQuality("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.");
+            AddEngineSwitch("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.");
+            AddEngineQuality("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.");
+            AddEngineSwitch("shadow_long_shadows", "Long shadows", "Enables long shadows.");
+            AddEngineSwitch("shadow_particle_shadows", "Particle shadows", "Enables shadows cast by particles.");
+            AddEngineVals("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", "0", "1", "2", "3");
+            // Lighting, Materials & Geometry
+            AddEngineQuality("lighting_quality", "Lighting quality", "Overall lighting quality.");
+            AddEngineQuality("mirror_quality", "Mirror quality", "Quality of mirror reflections.");
+            AddEngineQuality("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and similar materials).");
+            AddEngineQuality("tessellation", "Tessellation", "Overall tessellation level.");
+            AddEngineSwitch("tree_tessellation_enabled", "Tree tessellation", "Enables tessellation on trees.");
+            AddEngineQuality("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.");
+            AddEngineQuality("alpha_transmission", "Light through thin surfaces", "Quality of light passing through thin surfaces (leaves, cloth).");
+            AddEngineQuality("decal_quality", "Decal quality", "Quality of decals.");
+            AddEngineQuality("deepsurface_quality", "Deep surface quality", "Quality of deformable deep surfaces (snow, mud, sand).");
+            AddEngineQuality("imposter_quality", "Imposter quality", "Quality of distant object imposters.");
+            AddEngineSwitch("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.");
+            AddEngineQuality("fur_display_quality", "Fur display quality", "Quality of fur rendering.");
+            AddEngineQuality("hair_gpu_memory_budget", "Hair memory budget", "GPU memory budget allocated for hair.");
+            AddEngineQuality("hair_simulation_quality", "Hair simulation quality", "Quality of hair simulation.");
+            // Water
+            AddEngineQuality("water_quality", "Water quality", "Overall water quality.");
+            AddEngineQuality("water_lighting_quality", "Water lighting quality", "Quality of water lighting.");
+            AddEngineQuality("water_simulation_quality", "Water simulation quality", "Quality of water simulation.");
+            AddEngineQuality("water_surface_wave_sim_quality", "Water wave simulation", "Quality of water surface wave simulation.");
+            AddEngineQuality("water_tessellation_quality", "Water tessellation", "Quality of water tessellation.");
+            AddEngineVals("water_reflection_res_x", "Water reflection width", "Horizontal resolution of water reflections.", "256", "512", "1024", "2048");
+            AddEngineVals("water_reflection_res_y", "Water reflection height", "Vertical resolution of water reflections.", "128", "256", "512", "1024");
+            AddEngineSwitch("water_reflection_ssr", "Water screen-space reflection", "Screen-space reflections on water.");
+            // Shading, Post-FX & Engine Queues
+            AddEngineSwitch("vrs_enabled", "Variable-rate shading (VRS)", "Hardware variable-rate shading for extra GPU headroom.");
+            AddEngineVals("ssro_sample_count", "Screen-space samples (SSRO)", "Samples for screen-space reflection and occlusion (lower = faster GPU).", "1", "2", "4", "8");
+            AddEngineSwitch("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.");
+            AddEngineSwitch("transfer_queues_enabled", "Transfer queues", "Lets the title use its transfer queues.");
+            AddEngineSwitch("motion_blur", "Motion blur", "The title's motion blur.");
+            AddEngineVals("motion_blur_limit", "Motion blur limit", "Longest motion blur length (title default 16).", "4", "8", "12", "16", "24", "32");
+            AddEngineVals("motion_blur_scale", "Motion blur scale", "Strength factor on motion blur length (title default 1).", "0.25", "0.5", "0.75", "1", "1.5", "2");
+            AddEngineVals("gamma", "Gamma", "Picture gamma (0 to 30; title default 15 = 2.4).", "0", "2", "4", "6", "8", "10", "12", "14", "15", "16", "18", "20", "22", "24", "26", "28", "30");
+            AddEngineVals("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Lens flare resolution as a power-of-two division of the screen.", "0", "1", "2", "3", "4");
+            AddEngineQuality("timecycle_quality", "Time-of-day quality", "Quality of time-of-day lighting and atmospheric effects.");
+            AddEngineSwitch("map_msaa", "Map multisampling (MSAA)", "Multisampling of the in-game map.");
+            AddEngineVals("sync_interval", "Sync interval", "Display refreshes per frame (used when frame-rate cap is 0).", "1", "2", "3", "4");
+            AddEngineVals("scaling_mode", "Render scale (title's)", "The title's internal render scale when DLSS/FSR are off.", "1/1", "1/2", "2/3", "3/4", "4/5", "5/6", "7/8", "9/10", "11/12", "14/15", "29/30");
+            AddEngine("language", "Overlay & menu language", "Language for the F1 overlay menu.",
+                C("Auto", "auto"), C("English", "en"), C("Deutsch", "de"), C("Français", "fr"), C("Polski", "pl"),
+                C("Türkçe", "tr"), C("简体中文", "zh-CN"), C("繁體中文", "zh-TW"), C("Español", "es"), C("Português (BR)", "pt-BR"));
+
             // Performance
             AtlasKeys.Add("chunks");
             Toggle("chunks", "Chunks", false, "Build nearby pipelines while moving. Turning this on switches Compile all to Standard. Selecting Compile all turns Chunks off.");
@@ -235,24 +413,27 @@ namespace GameLauncher
             AtlasKeys.Add("compute_chain");
             Toggle("compute_chain", "Compute chain", false, "Basic compute barriers. Replaces Compute chain tex.");
             AtlasKeys.Add("compute_chain_tex");
-            Toggle("compute_chain_tex", "Compute chain tex", false, "Extends Compute chain to compatible textures. Replaces the basic mode.");
+            Toggle("compute_chain_tex", "Compute chain tex", true, "Extends Compute chain to compatible textures. Replaces the basic mode.");
             AtlasKeys.Add("barrier_coalesce");
             Toggle("barrier_coalesce", "Barrier coalesce", false, "Merge consecutive barriers without deferred graphics sync. Replaces Sync after compute.");
             AtlasKeys.Add("sync_after_compute");
-            Toggle("sync_after_compute", "Sync after compute", false, "Includes barrier coalescing and defers graphics sync. Replaces Barrier coalesce.");
-            AtlasToggle("narrow_indirect", false);
-            AtlasToggle("scoped_copy_barrier", false);
+            Toggle("sync_after_compute", "Sync after compute", true, "Includes barrier coalescing and defers graphics sync. Replaces Barrier coalesce.");
+            AtlasToggle("narrow_indirect", true);
+            AtlasToggle("scoped_copy_barrier", true);
             AtlasToggle("deep_barriers", true);
             AtlasToggle("copy_batch_barriers", true);
+            Toggle("opt_barrier_dedup", "Deduplicate global barriers", true, "Deduplicates and coalesces redundant global barriers per BarrierX call to cut amdxc64 flush overhead (LARP_OPT_BARRIER_DEDUP).");
+            Toggle("opt_draw_fast", "Fast draw path (PSO & layout cache)", true, "Dedupes descriptor seqlock reads, caches static layout shape, and skips duplicate PSO keeps per command list (LARP_OPT_DRAW_FAST).");
+            Toggle("opt_gpu_upload_staging", "4 MiB GPU_UPLOAD staging arenas", true, "Uses 4 MiB GPU_UPLOAD VRAM arenas sized for RDNA 3 Infinity Cache instead of 16 MiB system arenas (LARP_OPT_GPU_UPLOAD_STAGING).");
             Toggle("kestrel_rt_sites", "RT site tables (58 of 64)", true, "Use Thanontos’ tables for 58 programs. Six stay on bundled shaders to avoid crashes. Off restores all replacements.");
             Toggle("larp_texture_at_cache", "Texture lookup cache", true, "Reuse recent texture lookups on each CPU thread.");
             Toggle("larp_copy_memo", "Buffer lookup cache", true, "Reuse buffer lookups within each command list.");
             Toggle("larp_descriptor_stripes", "Descriptor lock striping", true, "Spread descriptor updates over more locks to reduce CPU contention.");
             AtlasKeys.Add("rt_narrow_barriers");
-            Toggle("rt_narrow_barriers", "RT Narrow Barriers", false,
+            Toggle("rt_narrow_barriers", "RT Narrow Barriers", true,
                 "Uses scoped ray tracing build barriers. Turning this off also turns off Parallel BLAS.");
             AtlasKeys.Add("rt_parallel_blas");
-            Toggle("rt_parallel_blas", "RT Parallel BLAS", false,
+            Toggle("rt_parallel_blas", "RT Parallel BLAS", true,
                 "Allows independent ray tracing structures to build in parallel. Enables Ray tracing and RT Narrow Barriers.");
             AtlasToggle("smart_split", true);
             AtlasKeys.Add("chunks_atlas");
@@ -443,7 +624,7 @@ namespace GameLauncher
                 return v == "1" || v.Equals("on", StringComparison.OrdinalIgnoreCase);
             };
             // Reconcile custom overrides after they have been merged into the launch environment.
-            env["LARP_ALIAS_SHARE"] = "0";
+            // (Alias sharing is off in the runtime itself since 2.0: cardmem::share_pool.)
             string noRt = (env["LARP_NO_RT"] ?? "").Trim().ToLowerInvariant();
             if (on("NO_RT") || noRt == "true" || noRt == "yes") {
                 env["LARP_RT_PARALLEL_BLAS"] = "0";
@@ -465,7 +646,7 @@ namespace GameLauncher
             string[] keys = { "PIPELINE_KEEP_ALL", "PIPELINE_BUILD_ALL", "PIPELINE_USED_ONLY",
                 "CHUNKS", "CHUNKS_RELEASE", "CHUNKS_ACTIVE", "CHUNKS_ATLAS", "CHUNKS_LEAD",
                 "COMPUTE_CHAIN", "COMPUTE_CHAIN_TEX", "BARRIER_COALESCE", "SYNC_AFTER_COMPUTE",
-                "RT_NARROW_BARRIERS", "RT_PARALLEL_BLAS", "ALIAS_SHARE",
+                "RT_NARROW_BARRIERS", "RT_PARALLEL_BLAS",
                 "SHADER_D2", "MIDLAYER_BUDGET", "TEX_LINKS", "NATIVE_F16", "FAST_PERMUTE" };
             return "Performance settings: " + string.Join(" ", keys.Select(k =>
                 k + "=" + (env["LARP_" + k] == null ? "auto" :
@@ -486,10 +667,10 @@ namespace GameLauncher
         private string _optionsIni;
         private string _controlsIni;
         private string _logFile;
+        private PlayLog _playLog;
 
         // Every setting's value by key (the ini's other keys kept as read).
         private readonly Dictionary<string, string> _s = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private readonly object _logLock = new object();
 
         private Process _running;
         private volatile bool _buildingCache;
@@ -975,7 +1156,7 @@ namespace GameLauncher
         private static readonly string[][] Tabs =
         {
             new[] { "game", "Game" }, new[] { "display", "Display" }, new[] { "graphics", "Graphics" },
-            new[] { "performance", "Performance" }, new[] { "controls", "Controls" },
+            new[] { "engine", "Engine" }, new[] { "performance", "Performance" }, new[] { "controls", "Controls" },
             new[] { "dependencies", "Dependencies" }, new[] { "advanced", "Advanced" }
         };
 
@@ -985,10 +1166,11 @@ namespace GameLauncher
             {
                 case "game": return new[] { "game_dir", "console" };
                 case "display": return new[] { "resolution", "hud_placement", "hud_scale", "hud_edge", "hud_bottom", "display_mode", "fps", "desired_fps", "vsync", "hdr", "hdr_paper_white", "hdr_peak" };
-                case "graphics": return new[] { "upscaler", "upscaler_mode", "title_taa", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "exposure",
+                case "graphics": return new[] { "upscaler", "upscaler_mode", "title_taa", "sharpening", "frame_generation", "frame_generator", "hudless_fg", "texture_detail", "texture_streaming_quality", "max_tex_upgrades", "exposure", "contrast", "saturation",
                                                 "allow_rt", "light_rt", "rt_sun_shadows", "rt_local_shadows", "rt_lod_light_shadows", "rt_dynamic_shadows", "bvh_quality", "reflection_quality", "gi_quality", "volumetrics_quality", "volumetrics_lighting", "volumetrics_full_res", "weather_recovery",
                                                 "neural", "neural_card", "neural_sync", "neural_style", "neural_strength", "neural_preset", "neural_follow" };
-                case "performance": return new[] { "kestrel_rt_sites", "larp_texture_at_cache", "larp_copy_memo", "larp_descriptor_stripes",
+                case "engine": return Opts.EngineKeys.ToArray();
+                case "performance": return new[] { "kestrel_rt_sites", "opt_barrier_dedup", "opt_draw_fast", "opt_gpu_upload_staging", "larp_texture_at_cache", "larp_copy_memo", "larp_descriptor_stripes",
                                                    "pipeline_mode", "preload_threads", "pipeline_wait", "stream_budget",
                                                    "native_f16", "fast_permute", "shader_loop_exit", "shader_join_edges", "one_queue",
                                                    "high_fps_detail", "lod_scale", "small_cull", "grass", "trees", "vehicle_bias", "vehicle_hd", "vehicle_tex", "particles" }.Concat(Opts.AtlasKeys).ToArray();
@@ -1004,6 +1186,11 @@ namespace GameLauncher
             {
                 case "allow_rt": return "Ray tracing & volumetrics";
                 case "neural": return "Neural rendering";
+                case "manual_mip_bias": return "Textures & distance LOD";
+                case "local_shadow_quality": return "Shadows";
+                case "lighting_quality": return "Lighting, materials & geometry";
+                case "water_quality": return "Water";
+                case "vrs_enabled": return "Shading, post-FX & engine queues";
                 case "high_fps_detail": return "World detail (less CPU work in busy scenes)";
                 case "upscaler": return "Upscaling and frame generation";
                 case "kestrel_rt_sites": return "RT site tables and RC.7 CPU settings";
@@ -1859,9 +2046,11 @@ namespace GameLauncher
         private TextBlock _warnings;
         private TextBlock _folderCheck;
 
-        private static readonly string[][] GameSettingMap =
+        private static readonly string[][] GameSettingMap = new[]
         {
             new[] { "desired_fps", "desired_fps" },
+            new[] { "texture_streaming_quality", "texture_streaming_quality" },
+            new[] { "max_tex_upgrades", "max_tex_upgrades_per_frame" },
             new[] { "rt_sun_shadows", "rt_directional_shadows" },
             new[] { "rt_local_shadows", "rt_local_shadows" },
             new[] { "rt_lod_light_shadows", "rt_lod_light_shadows" },
@@ -1872,7 +2061,7 @@ namespace GameLauncher
             new[] { "volumetrics_quality", "volumetrics_quality" },
             new[] { "volumetrics_lighting", "volumetrics_lighting_quality" },
             new[] { "volumetrics_full_res", "volumetrics_raymarch_resolution_unclamped" }
-        };
+        }.Concat(Opts.EngineKeys.Select(k => new[] { k, k })).ToArray();
 
         private static readonly string[] HighFpsDetailKeys =
         {
@@ -2024,7 +2213,7 @@ namespace GameLauncher
                     {
                         string v = Get(key);
                         UpdateGameSettingsIni(new[] { new[] { m[1], v == Opts.InGame ? "default" : v } });
-                        if (key == "desired_fps") break;
+                        if (Array.IndexOf(RtOnlyKeys, key) < 0 && key != "volumetrics_quality") break;
                         if (v != Opts.InGame && Array.IndexOf(RtOnlyKeys, key) >= 0 && Get("allow_rt") == "0")
                         {
                             _s["allow_rt"] = "1";
@@ -2158,7 +2347,11 @@ namespace GameLauncher
             new[] { "frame_generator", "mvfg" },
             new[] { "hudless_fg", "1" },
             new[] { "texture_detail", Opts.InGame },
+            new[] { "texture_streaming_quality", "ultra" },
+            new[] { "max_tex_upgrades", "5" },
             new[] { "exposure", "0.0" },
+            new[] { "contrast", Opts.InGame },
+            new[] { "saturation", Opts.InGame },
             new[] { "allow_rt", "1" },
             new[] { "light_rt", "0" },
             new[] { "neural", "off" },
@@ -2186,9 +2379,13 @@ namespace GameLauncher
         {
             var pairs = new List<string[]>();
             pairs.Add(new[] { "upscaler_mode", native ? "balanced" : Opts.InGame });
-            foreach (string key in "sharpening texture_detail exposure frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
+            foreach (string key in "sharpening texture_detail exposure contrast saturation frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
                 pairs.Add(new[] { key, native && key == "sharpening" ? "1" : Opts.InGame });
-            foreach (var m in GameSettingMap) pairs.Add(new[] { m[0], Opts.InGame });
+            foreach (var m in GameSettingMap) pairs.Add(new[] { m[0],
+                m[0] == "texture_streaming_quality" ? "ultra" :
+                m[0] == "max_tex_upgrades" ? "5" :
+                m[0] == "vrs_enabled" ? "on" :
+                m[0] == "ssro_sample_count" ? "2" : Opts.InGame });
             pairs.AddRange(new[] {
                 new[] { "upscaler", native ? "fsr" : "game" }, new[] { "hudless_fg", "0" },
                 new[] { "frame_generation", "off" }, new[] { "neural", "off" },
@@ -2200,7 +2397,7 @@ namespace GameLauncher
 
         private string[][] GameGraphicsDefaults(bool native)
         {
-            var keys = new HashSet<string>(("upscaler upscaler_mode upscaler_sharpening exposure frame_generation frame_generator neural_rendering neural_sync neural_style neural_strength neural_preset neural_follow_motion texture_detail scaling_mode motion_blur motion_blur_limit motion_blur_scale gamma directional_shadow_quality desired_fps vehicle_max_texture_quality").Split(' '), StringComparer.OrdinalIgnoreCase);
+            var keys = new HashSet<string>(("upscaler upscaler_mode upscaler_sharpening exposure frame_generation frame_generator neural_rendering neural_sync neural_style neural_strength neural_preset neural_follow_motion texture_detail texture_streaming_quality max_tex_upgrades_per_frame scaling_mode motion_blur motion_blur_limit motion_blur_scale gamma directional_shadow_quality desired_fps vehicle_max_texture_quality").Split(' '), StringComparer.OrdinalIgnoreCase);
             foreach (var m in GameSettingMap) keys.Add(m[1]);
             foreach (var m in RecommendedDetailGameIni) keys.Add(m[0]);
             string file = System.IO.Path.Combine(_appDir, "data", "7952987A", "settings.ini");
@@ -2215,6 +2412,10 @@ namespace GameLauncher
                 }
             }
             return keys.Select(k => new[] { k,
+                k == "texture_streaming_quality" ? "ultra" :
+                k == "max_tex_upgrades_per_frame" ? "5" :
+                k == "vrs_enabled" ? "on" :
+                k == "ssro_sample_count" ? "2" :
                 k == "upscaler" ? (native ? "fsr" : "off") :
                 k == "frame_generation" ? "off" :
                 native && k == "upscaler_mode" ? "balanced" : native && k == "upscaler_sharpening" ? "1" : "default" }).ToArray();
@@ -2240,6 +2441,7 @@ namespace GameLauncher
         {
             if (_running != null) { Message("Close the game before applying native settings."); return; }
             var defaults = RecommendedDetailGameIni.Concat(RecommendedGameIni).Concat(new[] {
+                new[] { "texture_streaming_quality", "ultra" },
                 new[] { "upscaler", "off" }, new[] { "upscaler_mode", "native" },
                 new[] { "frame_generation", "off" }, new[] { "frame_generator", "default" }
             }).ToArray();
@@ -2263,7 +2465,11 @@ namespace GameLauncher
             new[] { "frame_generator", "mvfg" },
             new[] { "hudless_fg", "1" },
             new[] { "texture_detail", Opts.InGame },
+            new[] { "texture_streaming_quality", "ultra" },
+            new[] { "max_tex_upgrades", "5" },
             new[] { "exposure", "0.0" },
+            new[] { "contrast", Opts.InGame },
+            new[] { "saturation", Opts.InGame },
             new[] { "allow_rt", "1" },
             new[] { "light_rt", "1" },
             new[] { "neural", "off" },
@@ -2295,6 +2501,7 @@ namespace GameLauncher
             new[] { "frame_generator", Opts.InGame },
             new[] { "hudless_fg", "1" },
             new[] { "texture_detail", Opts.InGame },
+            new[] { "texture_streaming_quality", "ultra" },
             new[] { "exposure", Opts.InGame },
             new[] { "neural", Opts.InGame },
             new[] { "pipeline_mode", "compile-all" },
@@ -2366,16 +2573,21 @@ namespace GameLauncher
             profile["hudless_fg"] = "0";
             profile["frame_generator"] = "mvfg";
             profile["desired_fps"] = "60";
+            profile["texture_streaming_quality"] = "ultra";
+            profile["max_tex_upgrades"] = "5";
+            profile["vrs_enabled"] = "on";
+            profile["ssro_sample_count"] = "2";
             profile["light_rt"] = "1";
             profile["neural_card"] = "amd";
             profile["chunks_max"] = "8000";
             foreach (var key in "native_f16 tex_atlas shader_loop_exit shader_join_edges".Split(' ')) profile[key] = "auto";
             foreach (var key in ("chunks chunks_active chunks_release tex_links midlayer_budget vram_line shader_d2 " +
-                "compute_chain compute_chain_tex barrier_coalesce sync_after_compute narrow_indirect scoped_copy_barrier " +
-                "rt_narrow_barriers rt_parallel_blas chunks_atlas one_queue diag_log diag_frames cpu_profile").Split(' ')) profile[key] = "0";
+                "compute_chain barrier_coalesce " +
+                "chunks_atlas one_queue diag_log diag_frames cpu_profile").Split(' ')) profile[key] = "0";
             foreach (var key in ("chunks_lead fixed_state_cache host_ia_cache delta_root_constants empty_work_skip entry_cache " +
                 "upload_pool wddm_batch dma_copy_coalesce deep_barriers copy_batch_barriers kestrel_rt_sites larp_texture_at_cache " +
-                "larp_copy_memo larp_descriptor_stripes smart_split fast_permute").Split(' ')) profile[key] = "1";
+                "larp_copy_memo larp_descriptor_stripes smart_split fast_permute " +
+                "opt_barrier_dedup opt_draw_fast opt_gpu_upload_staging compute_chain_tex sync_after_compute narrow_indirect scoped_copy_barrier rt_narrow_barriers rt_parallel_blas").Split(' ')) profile[key] = "1";
             return profile.Select(p => new[] { p.Key, p.Value }).ToArray();
         }
 
@@ -2384,6 +2596,10 @@ namespace GameLauncher
             var game = GameGraphicsDefaults(true).ToDictionary(p => p[0], p => p[1]);
             foreach (var p in HighFpsGameIni) game[p[0]] = p[1];
             game["desired_fps"] = "60";
+            game["texture_streaming_quality"] = "ultra";
+            game["max_tex_upgrades_per_frame"] = "5";
+            game["vrs_enabled"] = "on";
+            game["ssro_sample_count"] = "2";
             game["directional_shadow_quality"] = "low";
             game["upscaler"] = "fsr";
             game["upscaler_mode"] = "native"; game["upscaler_sharpening"] = "default";
@@ -3331,12 +3547,17 @@ namespace GameLauncher
             foreach (string resource in assembly.GetManifestResourceNames())
             {
                 if (!resource.StartsWith("atlas-table.", StringComparison.Ordinal)) continue;
-                string path = System.IO.Path.Combine(dir, resource.Substring("atlas-table.".Length));
+                // build.ps1 embeds the tables gzipped (14 MB of text, about a tenth of that packed).
+                bool packed = resource.EndsWith(".gz", StringComparison.Ordinal);
+                string name = resource.Substring("atlas-table.".Length);
+                if (packed) name = name.Substring(0, name.Length - 3);
+                string path = System.IO.Path.Combine(dir, name);
                 if (File.Exists(path)) continue;
                 string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    using (var src = assembly.GetManifestResourceStream(resource))
+                    using (var raw = assembly.GetManifestResourceStream(resource))
+                    using (var src = packed ? (Stream)new System.IO.Compression.GZipStream(raw, System.IO.Compression.CompressionMode.Decompress) : raw)
                     using (var dest = File.Create(temp)) src.CopyTo(dest);
                     try { File.Move(temp, path); }
                     catch (IOException) { if (!File.Exists(path)) throw; }
@@ -3364,6 +3585,50 @@ namespace GameLauncher
             return null;
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateHardLink(string newFile, string existingFile, IntPtr security);
+
+        // The installer ships one copy of each file bin\OptiScalerRuntime shares
+        // with bin\ (kestrel.exe, XeSS, D3D12, shader-replace): its shared.txt
+        // lists them as "<path in the folder>|<path in bin>" (tools/share-optiscaler-files.py).
+        // They are hard-linked here, or copied where the drive cannot link, and
+        // again when bin's file changed (an update). Without shared.txt the
+        // folder holds full copies, as before 3.7. Returns null or what failed.
+        internal static string ShareOptiScalerFiles(string binDir, string folder)
+        {
+            string list = System.IO.Path.Combine(folder, "shared.txt");
+            if (!File.Exists(list)) return null;
+            foreach (string raw in File.ReadAllLines(list))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("#")) continue;
+                int bar = line.IndexOf('|');
+                string target = bar > 0 ? Inside(folder, line.Substring(0, bar)) : null;
+                string source = bar > 0 ? Inside(binDir, line.Substring(bar + 1)) : null;
+                if (target == null || source == null) return "shared.txt: " + line;
+                var s = new FileInfo(source);
+                if (!s.Exists) return "missing bin\\" + line.Substring(bar + 1);
+                var t = new FileInfo(target);
+                if (t.Exists && t.Length == s.Length && t.LastWriteTimeUtc == s.LastWriteTimeUtc) continue;
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(target));
+                if (t.Exists) { t.IsReadOnly = false; t.Delete(); }
+                if (!CreateHardLink(target, source, IntPtr.Zero))
+                {
+                    File.Copy(source, target, true);
+                    File.SetLastWriteTimeUtc(target, s.LastWriteTimeUtc);
+                }
+            }
+            return null;
+        }
+
+        // root + relative, or null when it leaves root.
+        private static string Inside(string root, string relative)
+        {
+            string full = System.IO.Path.GetFullPath(System.IO.Path.Combine(root, relative));
+            string prefix = System.IO.Path.GetFullPath(root).TrimEnd('\\') + "\\";
+            return full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? full : null;
+        }
+
         private void Launch(bool preloadOnly)
         {
             if (PerformanceRules.Resolve(_s, null)) SaveSettings();
@@ -3385,6 +3650,14 @@ namespace GameLauncher
             {
                 launchExe = System.IO.Path.Combine(_binDir, "OptiScalerRuntime", Brand.Exe);
                 string folder = System.IO.Path.GetDirectoryName(launchExe);
+                string shareError;
+                try { shareError = ShareOptiScalerFiles(_binDir, folder); }
+                catch (Exception ex) { shareError = ex.Message; }
+                if (shareError != null)
+                {
+                    Message("The isolated OptiScaler folder could not be prepared (" + shareError + "). Repair Kestrel or choose another upscaler.");
+                    return;
+                }
                 if (!File.Exists(launchExe) || !File.Exists(System.IO.Path.Combine(folder, "winmm.dll")) ||
                     !File.Exists(System.IO.Path.Combine(folder, "OptiScaler.ini")))
                 {
@@ -3479,12 +3752,30 @@ namespace GameLauncher
                 if (Get(key) == "auto") env.Remove(variable);
                 else env[variable] = Get(key);
             }
+            env["LARP_OPT_BARRIER_DEDUP"] = Get("opt_barrier_dedup");
+            env["LARP_OPT_DRAW_FAST"] = Get("opt_draw_fast");
+            env["LARP_OPT_GPU_UPLOAD_STAGING"] = Get("opt_gpu_upload_staging");
+            // Ensure texture streaming quality (default Ultra) and any configured Engine tab
+            // overrides are written into settings.ini rather than locked via env vars.
+            var iniPairs = new List<string[]>();
+            string texStream = Get("texture_streaming_quality");
+            if (texStream != Opts.InGame) iniPairs.Add(new[] { "texture_streaming_quality", texStream });
+            string maxTexUp = Get("max_tex_upgrades");
+            if (maxTexUp != Opts.InGame) iniPairs.Add(new[] { "max_tex_upgrades_per_frame", maxTexUp });
+            foreach (string ek in Opts.EngineKeys)
+            {
+                string ev = Get(ek);
+                if (ev != Opts.InGame) iniPairs.Add(new[] { ek, ev });
+            }
+            if (iniPairs.Count > 0) UpdateGameSettingsIni(iniPairs.ToArray());
             SetIf(psi, "LARP_UPSCALER", Get("upscaler"));
             SetIf(psi, "LARP_SHARPENING", Get("sharpening"));
             if (Get("allow_rt") == "0")
                 env["LARP_NO_RT"] = "1";
             SetIf(psi, "LARP_TEXTURE_DETAIL", Get("texture_detail"));
             SetIf(psi, "LARP_EXPOSURE", Get("exposure"));
+            SetIf(psi, "LARP_CONTRAST", Get("contrast"));
+            SetIf(psi, "LARP_SATURATION", Get("saturation"));
             SetIf(psi, "LARP_NEURAL", neuralNvidia ? "off" : Get("neural"));
             SetIf(psi, "LARP_NEURAL_STYLE", Get("neural_style"));
             SetIf(psi, "LARP_NEURAL_STRENGTH", Get("neural_strength"));
@@ -3573,7 +3864,6 @@ namespace GameLauncher
             env["KESTREL_HUD_EDGE"] = Get("hud_edge");
             env["KESTREL_HUD_BOTTOM"] = Get("hud_bottom");
             env["KESTREL_CAPTURE_DEFAULTS"] = "1";
-            env["LARP_SKIP_INTRO"] = "1";
             ConfigureRendering(env);
             if (env["LARP_CHUNKS"] == "1" || env["LARP_MIDLAYER_BUDGET"] == "1" || env["LARP_TEX_LINKS"] == "1")
             {
@@ -3583,16 +3873,17 @@ namespace GameLauncher
 
             try
             {
-                File.WriteAllText(_logFile,
+                if (_playLog != null) _playLog.Close();
+                var log = _playLog = PlayLog.Open(_logFile,
                     "=== Launcher started at " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===" + Environment.NewLine +
-                    preNote + "Command: " + launchExe + " " + psi.Arguments + Environment.NewLine, new UTF8Encoding(false));
+                    preNote + "Command: " + launchExe + " " + psi.Arguments + Environment.NewLine);
 
                 var lockedBefore = LockedAmdCacheFiles();
                 psi.EnvironmentVariables.Remove("KESTREL_STARTUP_HWND");
                 if (!preloadOnly) psi.EnvironmentVariables["KESTREL_STARTUP_HWND"] = new WindowInteropHelper(this).Handle.ToInt64().ToString();
                 var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
-                proc.OutputDataReceived += (s, e) => AppendLogLine(proc, e.Data);
-                proc.ErrorDataReceived += (s, e) => AppendLogLine(proc, e.Data);
+                proc.OutputDataReceived += (s, e) => AppendLogLine(proc, log, e.Data);
+                proc.ErrorDataReceived += (s, e) => AppendLogLine(proc, log, e.Data);
                 proc.Exited += delegate
                 {
                     int code = -1;
@@ -3620,7 +3911,7 @@ namespace GameLauncher
                     }));
                 };
                 proc.Start();
-                if (!preloadOnly) AppendLogLine(proc, SetGamePriority(proc));
+                if (!preloadOnly) AppendLogLine(proc, log, SetGamePriority(proc));
                 proc.BeginOutputReadLine();
                 proc.BeginErrorReadLine();
                 _running = proc; if(!preloadOnly)StartArtwork(proc, wideOutput); UpdatePlayback();
@@ -3661,19 +3952,15 @@ namespace GameLauncher
             }
         }
 
-        private void AppendLogLine(Process source, string line)
+        private void AppendLogLine(Process source, PlayLog log, string line)
         {
             if (line == null) return;
             try
             {
                 // Disk logging must never decide whether the player can see the game.
-                try { lock (_logLock) File.AppendAllText(_logFile, line + Environment.NewLine, new UTF8Encoding(false)); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-                string trimmed = line.Trim();
-                if (trimmed.Length == 0) return;
-                // Drop the console's colour codes.
-                string plain = System.Text.RegularExpressions.Regex.Replace(trimmed, @"\x1b\[[0-9;]*m", "");
+                if (log != null) log.Line(line);
+                string plain = PlayLog.Plain(line.Trim());
+                if (plain.Length == 0) return;
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if(source != _running)return;
@@ -3951,7 +4238,7 @@ namespace GameLauncher
         private static string BuildIssueLogExcerpt(List<IssueLog> logs)
         {
             var sb = new StringBuilder();
-                const int maxChars = 650;
+            const int maxChars = 4000;
             foreach (var log in logs)
             {
                 string text = log.Text.Trim();
@@ -4088,7 +4375,7 @@ namespace GameLauncher
 
             var includeLogs = new CheckBox
             {
-                Content = "Include recent launcher/game logs",
+                Content = "Prepare sanitized logs for this report (local preview + ZIP)",
                 IsChecked = false,
                 Foreground = Pal.Text,
                 Margin = new Thickness(0, 16, 0, 4)
@@ -4096,10 +4383,64 @@ namespace GameLauncher
             fields.Children.Add(includeLogs);
             fields.Children.Add(new TextBlock
             {
-                Text = "The excerpt is pasted into the draft and your Windows account name is removed. A sanitized ZIP (logs, crash details, and settings) is also generated so you can attach it to the draft. Review both before submitting; other file paths may remain.",
+                Text = "Log excerpts are kept strictly local and are never placed into the GitHub URL. Review or edit the preview below, copy it to paste into the issue body, or attach the sanitized ZIP generated in the logs folder.",
                 TextWrapping = TextWrapping.Wrap,
                 Foreground = Pal.Dim
             });
+
+            string localExcerpt = BuildIssueLogExcerpt(logs);
+            var previewPanel = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 10, 0, 0) };
+            var previewHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            var copyExcerpt = new Button
+            {
+                Content = "Copy log excerpt",
+                MinWidth = 130,
+                Height = 28,
+                Padding = new Thickness(10, 0, 10, 0),
+                Background = Pal.Panel,
+                Foreground = Pal.Text,
+                BorderBrush = Pal.Line
+            };
+            DockPanel.SetDock(copyExcerpt, Dock.Right);
+            previewHeader.Children.Add(copyExcerpt);
+            previewHeader.Children.Add(new TextBlock
+            {
+                Text = "Sanitized log excerpt preview (not sent in URL)",
+                Foreground = Pal.Text,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            previewPanel.Children.Add(previewHeader);
+            var excerptBox = new TextBox
+            {
+                Text = localExcerpt.Length == 0 ? "No log files were found." : localExcerpt,
+                Height = 140,
+                AcceptsReturn = true,
+                TextWrapping = TextWrapping.NoWrap,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = Pal.Input,
+                Foreground = Pal.Text,
+                CaretBrush = Brushes.White,
+                BorderBrush = Pal.Line,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(8),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11.5
+            };
+            previewPanel.Children.Add(excerptBox);
+            fields.Children.Add(previewPanel);
+
+            includeLogs.Checked += delegate { previewPanel.Visibility = Visibility.Visible; };
+            includeLogs.Unchecked += delegate { previewPanel.Visibility = Visibility.Collapsed; };
+            copyExcerpt.Click += delegate
+            {
+                try
+                {
+                    Clipboard.SetText(excerptBox.Text ?? "");
+                    copyExcerpt.Content = "Copied!";
+                }
+                catch (Exception ex) { Message("Could not copy log excerpt: " + ex.Message); }
+            };
 
             open.Click += delegate
             {
@@ -4145,23 +4486,18 @@ namespace GameLauncher
                 if (includeLogs.IsChecked == true)
                 {
                     logZip = CreateIssueLogZip();
-                    string excerpt = BuildIssueLogExcerpt(logs);
                     body.AppendLine();
-                    body.AppendLine("### Recent logs (excerpt)");
-                    body.AppendLine("```text");
-                    body.AppendLine(excerpt.Length == 0 ? "No log files were found." : excerpt);
-                    body.AppendLine("```");
-                    body.AppendLine();
+                    body.AppendLine("### Logs");
                     body.AppendLine(logZip == null
-                        ? "The launcher could not create a log ZIP. The excerpt above is included; attach a ZIP using the existing 'Zip logs for a report' button if needed."
-                        : "The launcher created a sanitized log ZIP. Attach it to this GitHub draft from the app's logs folder.");
+                        ? "_Paste your reviewed log excerpt from Kestrel Launcher here, or attach a ZIP using 'Zip logs for a report'._"
+                        : "_A sanitized log ZIP was created in Kestrel's logs folder. Drag and drop it here, or paste your reviewed log excerpt from the launcher preview._");
                 }
 
                 string encodedTitle = Uri.EscapeDataString(titleText);
                 string encodedBody = Uri.EscapeDataString(body.ToString());
                 if (encodedTitle.Length + encodedBody.Length + 100 > 7000)
                 {
-                    Message("This report is too long to open as a GitHub draft. Shorten the explanation or uncheck the log excerpt, then try again.");
+                    Message("This report is too long to open as a GitHub draft. Shorten the explanation, then try again.");
                     return;
                 }
                 string url = "https://github.com/" + Brand.Repo + "/issues/new?title=" + encodedTitle + "&body=" + encodedBody;

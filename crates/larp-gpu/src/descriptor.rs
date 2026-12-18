@@ -704,12 +704,15 @@ fn constant_of(i: u32, generation: u32) -> View {
 }
 
 /// A placed view's shape and its address.
+/// Strips struct padding words (`resource[1]` and `resource[13]`) via
+/// [`crate::resource::placed_desc_key`] so uninitialized stack filler never
+/// creates duplicate shapes or duplicate staged views.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, *resource, rest),
+        (unordered, crate::resource::placed_desc_key(resource), rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1414,6 +1417,7 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
@@ -1502,6 +1506,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
         placed_record(handle, View::Placed(true, resource, desc));
     }
 }

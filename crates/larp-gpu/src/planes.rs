@@ -35,6 +35,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float contrast;
+    float saturation;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -57,24 +59,45 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+float3 apply_picture_fx(float3 lin, float3 luma_w, float pivot) {
+    if (contrast != 1.0) {
+        lin = max((lin - pivot) * contrast + pivot, 0.0);
+    }
+    if (saturation != 1.0) {
+        float luma = dot(lin, luma_w);
+        lin = max(lerp(float3(luma, luma, luma), lin, saturation), 0.0);
+    }
+    return lin;
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane (premultiplied alpha) over HDR10 PQ back buffer.
+    // Unpremultiply before sRGB -> linear -> BT.2020 -> PQ and re-premultiply
+    // by alpha for the ONE / INV_SRC_ALPHA blend state.
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        float a = saturate(col.a);
+        if (a <= 1e-5) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        float3 straight = saturate(col.rgb / a);
+        float3 lin709 = pow(straight, 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * a;
+        col.a = a;
         return col;
     }
-    if (exposure_mul != 1.0) {
+    if (exposure_mul != 1.0 || contrast != 1.0 || saturation != 1.0) {
         if ((flags & 1u) != 0u) {
-            col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
+            float3 nits = pq_to_linear(col.rgb) * exposure_mul;
+            nits = apply_picture_fx(nits, float3(0.2627, 0.6780, 0.0593), paper_white_nits * 0.18);
+            col.rgb = linear_to_pq(nits);
         } else {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            lin = apply_picture_fx(lin, float3(0.2126, 0.7152, 0.0722), 0.18);
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
@@ -84,11 +107,44 @@ float4 texel(Corner c) : SV_Target {
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
+/// Validated picture contrast (`LARP_CONTRAST`, 0.75..=1.25, 1.0 = neutral) (#27).
+static CONTRAST: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// Validated picture saturation (`LARP_SATURATION`, 0.50..=1.50, 1.0 = neutral) (#27).
+static SATURATION: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+fn clamp_picture_param(val: f64, lo: f32, hi: f32, default: f32) -> f32 {
+    if val.is_finite() { (val as f32).clamp(lo, hi) } else { default }
+}
 
 /// Sets the live exposure offset in EV (clamped to `-2.0..=2.0`, 0.0 = off).
 pub fn ask_exposure(ev: f64) {
-    let clamped = if ev.is_finite() { (ev as f32).clamp(-2.0, 2.0) } else { 0.0 };
-    EXPOSURE_EV.store(clamped.to_bits(), Ordering::Relaxed);
+    EXPOSURE_EV.store(clamp_picture_param(ev, -2.0, 2.0, 0.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Sets validated picture contrast (clamped to `0.75..=1.25`, 1.0 = off).
+pub fn ask_contrast(value: f64) {
+    CONTRAST.store(clamp_picture_param(value, 0.75, 1.25, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Sets validated picture saturation (clamped to `0.50..=1.50`, 1.0 = off).
+pub fn ask_saturation(value: f64) {
+    SATURATION.store(clamp_picture_param(value, 0.50, 1.50, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+fn init_picture_fx_env() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(raw) = std::env::var("LARP_CONTRAST")
+            && let Ok(v) = raw.trim().parse::<f64>()
+        {
+            ask_contrast(v);
+        }
+        if let Ok(raw) = std::env::var("LARP_SATURATION")
+            && let Ok(v) = raw.trim().parse::<f64>()
+        {
+            ask_saturation(v);
+        }
+    });
 }
 
 /// Current exposure offset in EV.
@@ -96,9 +152,23 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Current validated picture contrast (`0.75..=1.25`).
+pub fn contrast() -> f32 {
+    init_picture_fx_env();
+    f32::from_bits(CONTRAST.load(Ordering::Relaxed))
+}
+
+/// Current validated picture saturation (`0.50..=1.50`).
+pub fn saturation() -> f32 {
+    init_picture_fx_env();
+    f32::from_bits(SATURATION.load(Ordering::Relaxed))
+}
+
+/// Whether a non-neutral exposure or picture effect is currently active.
 pub(crate) fn exposure_active() -> bool {
     exposure_ev().abs() > 1e-4
+        || (contrast() - 1.0).abs() > 1e-4
+        || (saturation() - 1.0).abs() > 1e-4
 }
 
 /// Status string for the F1 settings menu.
@@ -171,7 +241,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -370,6 +440,8 @@ pub(crate) fn record(
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let contrast_val = if blend { 1.0f32 } else { contrast() };
+        let saturation_val = if blend { 1.0f32 } else { saturation() };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = if hdr && blend {
             2
@@ -378,7 +450,13 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            contrast_val.to_bits(),
+            saturation_val.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -435,5 +513,14 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn picture_effect_controls_clamp_and_reject_non_finite() {
+        assert_eq!(clamp_picture_param(f64::NAN, 0.75, 1.25, 1.0), 1.0);
+        assert_eq!(clamp_picture_param(f64::INFINITY, 0.75, 1.25, 1.0), 1.0);
+        assert_eq!(clamp_picture_param(0.1, 0.75, 1.25, 1.0), 0.75);
+        assert_eq!(clamp_picture_param(5.0, 0.75, 1.25, 1.0), 1.25);
+        assert_eq!(clamp_picture_param(1.15, 0.50, 1.50, 1.0), 1.15);
     }
 }

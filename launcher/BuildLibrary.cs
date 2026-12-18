@@ -545,10 +545,10 @@ namespace GameLauncher
         void StartOther(RuntimeBuild b,ProcessStartInfo psi){
             RuntimeLibrary.Verify(b);
             var log=IOPath.Combine(b.Root,"logs","play.log");
-            File.WriteAllText(log,b.Label+Environment.NewLine);
+            var playLog=PlayLog.Open(log,b.Label+Environment.NewLine);
             var proc=new Process{StartInfo=psi};
             DataReceivedEventHandler write=delegate(object sender,DataReceivedEventArgs e){
-                if(e.Data!=null)try{lock(_logLock)File.AppendAllText(log,e.Data+Environment.NewLine);}catch(IOException){}catch(UnauthorizedAccessException){}
+                if(playLog!=null)playLog.Line(e.Data);
             };
             proc.OutputDataReceived+=write;proc.ErrorDataReceived+=write;
             proc.Start();_otherProcess=proc;UpdatePlayback();

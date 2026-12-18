@@ -473,11 +473,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         used(p, frame);
     }
     if p.made.get().is_none() {
-        let late = PHASES_READY.load(Ordering::Acquire).then(Instant::now);
+        let phases_ready = PHASES_READY.load(Ordering::Acquire);
+        let late = phases_ready.then(Instant::now);
         start(p, REQUESTED);
         if !p.lasting()
-            && let Some(budget) = pipeline_wait_budget()
+            && let Some(budget) = runtime_wait_budget(phases_ready, pipeline_wait_budget(), block_all_pipelines())
         {
+            bump(p);
             wait_budgeted(p, frame, budget);
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -488,20 +490,60 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
         if let Some(started) = late {
-            tracing::info!(pipeline = %p.key, frame, wait_us = started.elapsed().as_micros() as u64,
-                "kestrel pipeline wait");
+            let ready = p.made.get().is_some();
+            tracing::info!(
+                pipeline = %p.key,
+                frame,
+                ready,
+                wait_us = started.elapsed().as_micros() as u64,
+                "kestrel pipeline wait"
+            );
         }
     }
     p.made.get()?.as_ref()
 }
+
+/// Default per-frame wait budget across title threads for non-lasting graphics
+/// and mesh pipelines once gameplay is live (`PHASES_READY`). Fast blob-cache
+/// loads (~1-5 ms) still complete on a background worker within the same frame,
+/// while cold mid-game shader/mesh compiles (100 ms - 3+ s) never block the
+/// title/render thread into a multi-second freeze or Windows TDR (0x887A0005).
+const DEFAULT_RUNTIME_WAIT_BUDGET: Duration = Duration::from_millis(12);
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+fn runtime_wait_budget(
+    phases_ready: bool,
+    opt_in: Option<Duration>,
+    block_all: bool,
+) -> Option<Duration> {
+    if opt_in.is_some() {
+        return opt_in;
+    }
+    (phases_ready && !block_all).then_some(DEFAULT_RUNTIME_WAIT_BUDGET)
+}
+
+/// `LARP_PIPELINE_BLOCK_ALL=1`: opt-in escape hatch to restore unbounded
+/// synchronous compilation on the title thread during gameplay.
+fn block_all_pipelines() -> bool {
+    static BLOCK: OnceLock<bool> = OnceLock::new();
+    *BLOCK.get_or_init(|| {
+        let on = std::env::var_os("LARP_PIPELINE_BLOCK_ALL")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
+        if on {
+            tracing::info!("pipelines: mid-game blocking compile enabled (LARP_PIPELINE_BLOCK_ALL=1)");
+        }
+        on
+    })
+}
+
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// non-lasting graphics pipelines. Unset uses [`DEFAULT_RUNTIME_WAIT_BUDGET`]
+/// once gameplay is live (`PHASES_READY`) so mid-game compiles stay off the
+/// title thread unless `LARP_PIPELINE_BLOCK_ALL=1` is set.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -2312,6 +2354,25 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn runtime_wait_budget_bounds_gameplay_without_blocking_startup() {
+        // Before PHASES_READY (startup/loading), unset keeps full blocking preload behavior.
+        assert_eq!(runtime_wait_budget(false, None, false), None);
+        // Once gameplay is live (PHASES_READY), unset bounds waits to DEFAULT_RUNTIME_WAIT_BUDGET.
+        assert_eq!(runtime_wait_budget(true, None, false), Some(DEFAULT_RUNTIME_WAIT_BUDGET));
+        // Opt-in LARP_PIPELINE_BLOCK_ALL=1 restores unbounded blocking even during gameplay.
+        assert_eq!(runtime_wait_budget(true, None, true), None);
+        // Explicit LARP_PIPELINE_WAIT_MS takes precedence in both phases.
+        assert_eq!(
+            runtime_wait_budget(false, Some(Duration::from_millis(5)), false),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            runtime_wait_budget(true, Some(Duration::from_millis(20)), true),
+            Some(Duration::from_millis(20))
+        );
     }
 
     #[test]

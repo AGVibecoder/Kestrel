@@ -39,6 +39,45 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Margin before a tick deadline where we switch from OS sleep to a short
+/// spin-wait so Windows timer granularity (~1–2 ms) does not overshoot the
+/// frame-rate cap (#24).
+const SPIN_MARGIN: Duration = Duration::from_micros(1_500);
+
+/// Hybrid sleep + busy-spin until `dur` has elapsed from now.
+/// Avoids OS scheduler overshoot while keeping CPU usage near zero for the bulk
+/// of the wait.
+fn pace_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    if let Some(sleep_for) = dur.checked_sub(SPIN_MARGIN)
+        && !sleep_for.is_zero()
+    {
+        std::thread::sleep(sleep_for);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// Computes `(requested, selected)` frame intervals given the title's requested
+/// microsecond interval and an optional `LARP_FRAME_RATE` override.
+/// Preserves slower title-requested intervals (such as 30 Hz sequences) when an
+/// override requests a higher refresh rate.
+fn select_interval(length_us: u32, env_rate: Option<&str>) -> (Duration, Duration) {
+    let interval = match length_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    };
+    let selected = env_rate
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .filter(|rate| (61..=1000).contains(rate) && interval <= SIXTIETH)
+        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate));
+    (interval, selected)
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,17 +88,8 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    // The title still requests a 60 Hz device clock with a higher setting.
-    // Preserve requests for longer intervals, such as a 30 Hz sequence.
-    let selected = std::env::var("LARP_FRAME_RATE")
-        .ok()
-        .and_then(|rate| rate.trim().parse::<u32>().ok())
-        .filter(|rate| (61..=1000).contains(rate) && interval <= SIXTIETH)
-        .map_or(interval, |rate| interval.min(Duration::from_secs(1) / rate));
+    let env_rate = std::env::var("LARP_FRAME_RATE").ok();
+    let (interval, selected) = select_interval(length, env_rate.as_deref());
     tracing::info!(?interval, ?selected, "frame interval: requested and selected");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -164,10 +194,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        pace_sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        pace_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -224,4 +254,38 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_cap_selection_respects_caps_and_cutscenes() {
+        assert_eq!(select_interval(0, None), (SIXTIETH, SIXTIETH));
+        assert_eq!(
+            select_interval(16_667, Some("120")),
+            (SIXTIETH, Duration::from_secs(1) / 120)
+        );
+        assert_eq!(
+            select_interval(16_667, Some("240")),
+            (SIXTIETH, Duration::from_secs(1) / 240)
+        );
+        // 30 Hz sequence preserved even when cap override is 240 fps.
+        let thirty = Duration::from_micros(33_333);
+        assert_eq!(select_interval(33_333, Some("240")), (thirty, thirty));
+        // Invalid or out-of-range overrides fall back to requested interval.
+        assert_eq!(select_interval(16_667, Some("abc")), (SIXTIETH, SIXTIETH));
+        assert_eq!(select_interval(16_667, Some("0")), (SIXTIETH, SIXTIETH));
+        assert_eq!(select_interval(16_667, Some("2000")), (SIXTIETH, SIXTIETH));
+    }
+
+    #[test]
+    fn pace_sleep_does_not_wake_early() {
+        let target = Duration::from_millis(3);
+        let t0 = Instant::now();
+        pace_sleep(target);
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= target, "woke early: {elapsed:?} < {target:?}");
+    }
 }

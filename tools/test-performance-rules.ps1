@@ -60,12 +60,11 @@ foreach ($preload in $true,$false) {
     $e.Clear()
     $e['LARP_RT_PARALLEL_BLAS']='1'
     $e['LARP_RT_NARROW_BARRIERS']='0'
-    $e['LARP_ALIAS_SHARE']='1'
     $e['LARP_TEX_ATLAS']='1'
     $e['LARP_MIDLAYER_BUDGET']='0'
     $log=$prep.Invoke($null,@($e.psobject.BaseObject,$preload))
-    if ($e['LARP_RT_NARROW_BARRIERS'] -ne '1' -or $e['LARP_ALIAS_SHARE'] -ne '0' -or $e['LARP_MIDLAYER_BUDGET'] -ne '1') {throw 'Inconsistent overrides'}
-    if ($log -notmatch 'RT_NARROW_BARRIERS=1 RT_PARALLEL_BLAS=1 ALIAS_SHARE=0') {throw 'Effective flags missing'}
+    if ($e['LARP_RT_NARROW_BARRIERS'] -ne '1' -or $e['LARP_MIDLAYER_BUDGET'] -ne '1') {throw 'Inconsistent overrides'}
+    if ($log -notmatch 'RT_NARROW_BARRIERS=1 RT_PARALLEL_BLAS=1 SHADER_D2=') {throw 'Effective flags missing'}
     $e['LARP_NO_RT']='1'
     $null=$prep.Invoke($null,@($e.psobject.BaseObject,$preload))
     if ($e['LARP_RT_PARALLEL_BLAS'] -ne '0' -or $e['LARP_RT_NARROW_BARRIERS'] -ne '0') {throw 'Disabled RT still has active flags'}

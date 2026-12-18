@@ -324,8 +324,9 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
-pub(crate) fn copy_line(frames: f64) {
+/// not reached. Said only when there is something to say; at info level
+/// only on the frame-rate line's ticks (`at_info`), at debug otherwise.
+pub(crate) fn copy_line(frames: f64, at_info: bool) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
@@ -335,7 +336,7 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    if crate::cardzones::times() || crate::resident::enabled() {
+    if at_info && (crate::cardzones::times() || crate::resident::enabled()) {
         tracing::info!(
             "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
              ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -1333,17 +1334,27 @@ fn presents_ahead_line() {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
-fn card_clock_line(frames: f64, ms: f64) -> f64 {
+/// The idle line is at info level only on the frame-rate line's ticks
+/// (`at_info`), at debug otherwise.
+fn card_clock_line(frames: f64, ms: f64, at_info: bool) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     // Existing queue and submit-thread clocks, sampled only at the FPS interval.
     let submit_idle = behind.min(idle);
-    tracing::info!(
-        "GPU idle per frame: {idle:.2} ms, submit thread working {submit_idle:.2} ms, \
-         no submission work {:.2} ms; graphics waiting {graphics:.2} ms, compute waiting {compute:.2} ms",
-        idle - submit_idle
-    );
+    if at_info {
+        tracing::info!(
+            "GPU idle per frame: {idle:.2} ms, submit thread working {submit_idle:.2} ms, \
+             no submission work {:.2} ms; graphics waiting {graphics:.2} ms, compute waiting {compute:.2} ms",
+            idle - submit_idle
+        );
+    } else {
+        tracing::debug!(
+            "GPU idle per frame: {idle:.2} ms, submit thread working {submit_idle:.2} ms, \
+             no submission work {:.2} ms; graphics waiting {graphics:.2} ms, compute waiting {compute:.2} ms",
+            idle - submit_idle
+        );
+    }
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -13606,6 +13617,10 @@ impl Meter {
 
     fn report_second(&mut self, hwnd: HWND, elapsed: std::time::Duration) {
         let drawn = crate::draw::drawn();
+        // The per-second counter lines say their last second at info level
+        // only when the frame-rate line below is due (every 5 s), so a
+        // release log carries one sample of each per report, not five.
+        let report_tick = self.logged.elapsed() >= std::time::Duration::from_secs(5);
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
@@ -13706,7 +13721,7 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        let busy = card_clock_line(frames, ms);
+        let busy = card_clock_line(frames, ms, report_tick);
         crate::overlay::perf::second(busy, copy_mb, draws, cpu);
         crate::diag::second(&crate::diag::Second {
             fps,
@@ -13740,7 +13755,7 @@ impl Meter {
             else { crate::texplaces::second(); crate::texlinks::second(); }
         }
         crate::heapfeed::line(frames);
-        copy_line(frames);
+        copy_line(frames, report_tick);
         presents_ahead_line();
         crate::shadow::back_line(frames);
         {
@@ -13788,8 +13803,10 @@ impl Meter {
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         let hits = crate::draw::HEAP_SNAPSHOT_HITS.swap(0, Ordering::Relaxed) as f64 / frames;
-        if picked > 0.0 {
+        if picked > 0.0 && report_tick {
             tracing::info!("heap ranges per frame: {picked:.2} passes, {hits:.2} cached, {picked_ms:.3} ms total heap work");
+        } else if picked > 0.0 {
+            tracing::debug!("heap ranges per frame: {picked:.2} passes, {hits:.2} cached, {picked_ms:.3} ms total heap work");
         }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =

@@ -58,6 +58,10 @@ def stage(base, addons, license_file, dest):
         raise ValueError('Wrong launcher')
     if b'XeSS first dispatch succeeded' not in (binary/'kestrel.exe').read_bytes():
         raise ValueError('Wrong runtime')
+    # Ship one copy of what OptiScalerRuntime shares with bin (about 165 MB);
+    # the launcher hard-links them back from its shared.txt.
+    count, saved = runpy.run_path(str(ROOT/'tools/share-optiscaler-files.py'))['share'](dest)
+    print(f'{count} shared OptiScaler files left out ({saved / 1048576:.1f} MB)', flush=True)
     manifest = {}
     for p in dest.rglob('*'):
         if p.is_file():

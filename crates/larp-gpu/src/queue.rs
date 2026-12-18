@@ -1039,38 +1039,51 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
-        && let Some(host) = crate::host::host()
-    {
-        #[cfg(feature = "diagnostics")]
-        if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+    if planes > 0 && !plane_parameters.is_null() && let Some(host) = crate::host::host() {
+        let mut presented_planes = Vec::with_capacity(planes as usize);
+        for i in 0..planes as usize {
+            // SAFETY: the title passes `planes` plane descriptions; each lists `count` resources.
+            let plane = unsafe { &*plane_parameters.add(i) };
+            if plane.count == 0 || plane.resources.is_null() {
+                continue;
+            }
+            // SAFETY: `plane.count > 0` and `plane.resources` is non-null.
+            let resource = unsafe { *plane.resources };
+            if let Some((texture, _)) = crate::resource::host_side(resource) {
+                // SAFETY: live host texture.
+                let format = unsafe { texture.texture.GetDesc() }.Format;
+                presented_planes.push((resource, texture, format, plane._colour_space));
+            }
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
-            .collect();
-        let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        if !presented_planes.is_empty() {
+            let hdr_on = crate::hdr::display_info().is_some();
+            let formats_and_cs: Vec<_> = presented_planes.iter().map(|p| (p.2, p.3)).collect();
+            let primary = primary_plane_index(hdr_on, &formats_and_cs);
+            if primary != 0 {
+                static REORDERED: AtomicBool = AtomicBool::new(false);
+                if !REORDERED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        primary,
+                        planes = presented_planes.len(),
+                        formats = ?formats_and_cs.iter().map(|(f, cs)| (f.0, *cs)).collect::<Vec<_>>(),
+                        "present: HDR output gave interface plane first; presenting HDR scene plane first with UI blended over it"
+                    );
+                }
+            }
+            let (resource, texture, _, _) = presented_planes.remove(primary);
+            #[cfg(feature = "diagnostics")]
+            if crate::capture::listed(frame) {
+                tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+            }
+            let over: Vec<_> = presented_planes.into_iter().map(|(_, tex, _, _)| tex).collect();
+            let reflex = crate::reflex::present_begin();
+            let shown = host.present(&texture, &over, frame);
+            crate::reflex::present_end(reflex);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, resource, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (resource, shown);
+        }
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -1115,6 +1128,52 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
     *last = (black, drawn, last.2);
 }
 
+/// Picks which plane is the primary (opaque background) scene plane.
+/// Under HDR10 mode the title's `frame_end` submits the SDR interface plane
+/// first (8-bit Rec.709) and the HDR10 scene plane second (10-bit PQ / 16-bit
+/// float). Drawing the scene plane first ensures the swap chain activates
+/// 10-bit HDR10 and the SDR Pause/Map/HUD plane blends cleanly over it instead
+/// of being overwritten by the opaque scene.
+fn primary_plane_index(
+    hdr_on: bool,
+    planes: &[(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, u32)],
+) -> usize {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+    if !hdr_on || planes.len() < 2 {
+        return 0;
+    }
+    let is_hdr_fmt = |f| {
+        matches!(
+            crate::host::swap_format(f),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+        )
+    };
+    if !is_hdr_fmt(planes[0].0)
+        && let Some(idx) = planes.iter().enumerate().skip(1).find(|(_, (f, _))| is_hdr_fmt(*f)).map(|(i, _)| i)
+    {
+        return idx;
+    }
+    // Same format on both planes: fall back to colour_space (non-zero = HDR/BT.2020).
+    if planes[0].1 == 0
+        && let Some(idx) = planes.iter().enumerate().skip(1).find(|(_, (_, cs))| *cs != 0).map(|(i, _)| i)
+    {
+        return idx;
+    }
+    0
+}
+
+extern "system" fn suspend_x(_: This, flags: u32) -> HRESULT {
+    tracing::debug!(flags, "queues: SuspendX");
+    S_OK
+}
+
+extern "system" fn resume_x(_: This) -> HRESULT {
+    tracing::debug!("queues: ResumeX");
+    S_OK
+}
+
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -1125,7 +1184,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 14] = [
+const METHODS: [(usize, *const ()); 16] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1136,6 +1195,8 @@ const METHODS: [(usize, *const ()); 14] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer: 0xb8, slot 23)
+    (22, resume_x as *const ()),             // 0xb0 (newer: 0xc0, slot 24)
     (26, desc as *const ()),                 // 0xd0
     // 29 (0xe8) `CopyPageMappingsBatchX`: the title's streaming pager calls
     // it, and it does not run (`crate::pager`); a call is said by the
@@ -1171,3 +1232,38 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+
+    #[test]
+    fn hdr_plane_ordering_promotes_hdr_scene_before_sdr_ui() {
+        // SDR keeps original order.
+        assert_eq!(
+            primary_plane_index(false, &[(DXGI_FORMAT_R8G8B8A8_UNORM, 0), (DXGI_FORMAT_R8G8B8A8_UNORM, 0)]),
+            0
+        );
+        // HDR with UI first (8-bit SDR) and scene second (10-bit HDR10) promotes scene to primary.
+        assert_eq!(
+            primary_plane_index(true, &[(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0), (DXGI_FORMAT_R10G10B10A2_UNORM, 1)]),
+            1
+        );
+        // HDR with scene already first stays 0.
+        assert_eq!(
+            primary_plane_index(true, &[(DXGI_FORMAT_R10G10B10A2_UNORM, 1), (DXGI_FORMAT_R8G8B8A8_UNORM, 0)]),
+            0
+        );
+        // Same 10-bit format falls back to colour_space.
+        assert_eq!(
+            primary_plane_index(true, &[(DXGI_FORMAT_R10G10B10A2_UNORM, 0), (DXGI_FORMAT_R10G10B10A2_UNORM, 12)]),
+            1
+        );
+        // Newer queue vtable puts SuspendX at 0xb8 (slot 23) and ResumeX at 0xc0 (slot 24).
+        assert_eq!(newer_slot(21) * 8, 0xb8);
+        assert_eq!(newer_slot(22) * 8, 0xc0);
+    }
+}

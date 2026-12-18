@@ -72,6 +72,10 @@ pub fn init() {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
+                // Colour codes only for a console: the launcher pipes this
+                // output into logs/play.log, where they were a quarter of
+                // its bytes and showed as `^[[2m` in pasted reports.
+                .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
                 .with_writer(|| LogWriter(METER.get().then(meter_queue).flatten())),
         )
         .try_init();

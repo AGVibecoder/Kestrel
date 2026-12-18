@@ -2021,7 +2021,7 @@ fn drain(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     // have the heap shrink it.
     let mut copies = Vec::with_capacity(all.len());
     copies.extend(all.into_iter().map(|(_, q)| q));
-    plan::observe(number, &copies);
+    plan::apply(number, &mut copies);
     Some((copies, buffer))
 }
 
