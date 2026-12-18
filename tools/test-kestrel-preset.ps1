@@ -20,13 +20,13 @@ try{
   $type.GetMethod('ApplyGameProfile',$flags).Invoke($w,@($native))
   $ini=Invoke-ProfileMethod ReadGameValues
   if(!$type.GetMethod('GameApplied',$flags).Invoke($w,@($native))){throw 'Preset mismatch'}
-  if($native -and ($s['sharpening'] -ne '1' -or $ini['upscaler_sharpening'] -ne '1' -or $s['upscaler'] -ne 'fsr' -or $s['upscaler_mode'] -ne 'balanced' -or $ini['upscaler_mode'] -ne 'balanced' -or $ini['upscaler'] -ne 'fsr' -or $s['frame_generation'] -ne 'off')){throw 'Wrong Kestrel Preset values'}
+  if($native -and ($s['sharpening'] -ne '1' -or $ini['upscaler_sharpening'] -ne '1' -or $s['upscaler'] -ne 'optiscaler' -or $s['upscaler_mode'] -ne 'balanced' -or $ini['upscaler_mode'] -ne 'balanced' -or $ini['upscaler'] -ne 'fsr' -or $s['frame_generation'] -ne '3x' -or $s['frame_generator'] -ne 'mvfg' -or $s['hudless_fg'] -ne '1' -or $ini['frame_generation'] -ne '3x' -or $ini['frame_generator'] -ne 'mvfg')){throw 'Wrong Kestrel Preset values'}
   if($native){
    $render=[Collections.Specialized.StringDictionary]::new()
    $render['LARP_UPSCALER_SCALE']='1.0'
    $render['KESTREL_TITLE_SCALE']='1/1'
    $type.GetMethod('ConfigureRendering',$flags).Invoke($w,(,$render))
-   if($render['LARP_UPSCALER_SCALE'] -ne '0.58' -or $render['LARP_NO_FRAME_GEN'] -ne '1' -or $render['KESTREL_TITLE_SCALE'] -eq '1/1'){throw 'Incorrect Balanced launch environment'}
+   if($render['KESTREL_SR'] -ne 'optiscaler' -or $render['LARP_UPSCALER'] -ne 'fsr' -or $render['LARP_UPSCALER_SCALE'] -ne '0.58' -or $render['KESTREL_XESS_QUALITY'] -ne '102' -or $render['LARP_FRAME_GENERATION'] -ne '3x' -or $render['LARP_FRAME_GENERATOR'] -ne 'mvfg' -or $render['LARP_FG_HUDLESS'] -ne '1' -or $render.ContainsKey('LARP_NO_FRAME_GEN') -or $render['KESTREL_TITLE_SCALE'] -eq '1/1'){throw 'Incorrect OptiScaler 3x launch environment'}
   }
   if(!$native -and ($s['sharpening'] -eq '1' -or $ini['upscaler_sharpening'] -ne 'default')){throw 'Game Default changed'}
   foreach($easy in $true,$false){

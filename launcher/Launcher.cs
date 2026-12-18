@@ -2380,15 +2380,15 @@ namespace GameLauncher
             var pairs = new List<string[]>();
             pairs.Add(new[] { "upscaler_mode", native ? "balanced" : Opts.InGame });
             foreach (string key in "sharpening texture_detail exposure contrast saturation frame_generator neural_style neural_strength neural_preset neural_sync neural_follow lod_scale small_cull grass trees vehicle_bias vehicle_hd vehicle_tex particles".Split(' '))
-                pairs.Add(new[] { key, native && key == "sharpening" ? "1" : Opts.InGame });
+                pairs.Add(new[] { key, native && key == "sharpening" ? "1" : native && key == "frame_generator" ? "mvfg" : Opts.InGame });
             foreach (var m in GameSettingMap) pairs.Add(new[] { m[0],
                 m[0] == "texture_streaming_quality" ? "ultra" :
                 m[0] == "max_tex_upgrades" ? "5" :
                 m[0] == "vrs_enabled" ? "on" :
                 m[0] == "ssro_sample_count" ? "2" : Opts.InGame });
             pairs.AddRange(new[] {
-                new[] { "upscaler", native ? "fsr" : "game" }, new[] { "hudless_fg", "0" },
-                new[] { "frame_generation", "off" }, new[] { "neural", "off" },
+                new[] { "upscaler", native ? "optiscaler" : "game" }, new[] { "hudless_fg", native ? "1" : "0" },
+                new[] { "frame_generation", native ? "3x" : "off" }, new[] { "neural", "off" },
                 new[] { "allow_rt", "1" }, new[] { "light_rt", "0" },
                 new[] { "high_fps_detail", "0" }, new[] { "stream_budget", "default" }
             });
@@ -2417,7 +2417,8 @@ namespace GameLauncher
                 k == "vrs_enabled" ? "on" :
                 k == "ssro_sample_count" ? "2" :
                 k == "upscaler" ? (native ? "fsr" : "off") :
-                k == "frame_generation" ? "off" :
+                k == "frame_generation" ? (native ? "3x" : "off") :
+                k == "frame_generator" ? (native ? "mvfg" : "default") :
                 native && k == "upscaler_mode" ? "balanced" : native && k == "upscaler_sharpening" ? "1" : "default" }).ToArray();
         }
 
@@ -3025,7 +3026,7 @@ namespace GameLauncher
             });
             left.Children.Add(new TextBlock
             {
-                Text = recommended ? "Recommended active. FSR Native · FG Off · lighter shadows." : gameNative ? "Kestrel Preset active. FSR Balanced · Sharpening 1 · FG Off." :
+                Text = recommended ? "Recommended active. FSR Native · FG Off · lighter shadows." : gameNative ? "Kestrel Preset active. OptiScaler Balanced · Sharpening 1 · FG 3x (Built-in)." :
                     gameOn ? "Game graphics at 67% scale with frame generation off." :
                     nativeOn ? "Full resolution. Frame generation disabled." : activeCustom != null
                     ? "Saved preset \"" + activeCustom + "\" active."
@@ -3054,7 +3055,7 @@ namespace GameLauncher
             outer.Children.Add(g);
 
             outer.Children.Add(new TextBlock {
-                Text = "Pick a preset, then adjust resolution, frame generation and upscaling to taste.\nKestrel Preset uses FSR Balanced with sharpening 1 and frame generation off. Choose Native under Upscaler quality for full resolution.",
+                Text = "Pick a preset, then adjust resolution, frame generation and upscaling to taste.\nKestrel Preset uses OptiScaler Balanced with sharpening 1 and 3x frame generation (built-in). Choose Native under Upscaler quality for full resolution.",
                 TextWrapping = TextWrapping.Wrap, Foreground = Pal.Text, FontSize = 12.5, Margin = new Thickness(0, 6, 6, 0)
             });
             outer.Children.Add(new TextBlock {

@@ -18,7 +18,7 @@ The GPU.11 renderer suite passed 132 tests with 13 skipped. The paired gameplay 
 
 ## Kestrel Preset
 
-Select **Kestrel Preset** in Setup or Settings and confirm your display resolution. It uses **AMD FSR Balanced**, sharpening **1** and **frame generation off**. Balanced renders at about 58% of each output dimension before upscaling. This trades fine detail for less GPU work. Existing settings are preserved on upgrade. Reselect the preset to apply the change. To keep full resolution with FSR anti-aliasing, choose Native for Upscaler quality.
+Select **Kestrel Preset** in Setup or Settings and confirm your display resolution. It uses **OptiScaler (XeSS input) Balanced**, sharpening **1**, **3x frame generation (built-in MVFG)** and **Keep the HUD sharp** on. Balanced renders at about 58% of each output dimension before upscaling. Existing settings are preserved on upgrade. Reselect the preset to apply the change. To keep full resolution, choose Native for Upscaler quality.
 
 ## Earlier changes in 3.5
 
