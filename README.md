@@ -1,8 +1,18 @@
-# Kestrel 3.6
+# Kestrel
 
-**[Download Kestrel-Setup.exe for Windows x64](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)**
+**[Try KXR 1.1](https://github.com/AGVibecoder/KXR/releases/tag/v1.1)** · [KXR source](https://github.com/AGVibecoder/KXR) · [Download classic Kestrel 3.7.2](https://github.com/AGVibecoder/Kestrel/releases/tag/v3.7.2)
 
-Close the game and launcher, back up your saves, and install to your existing Kestrel folder to retain your settings. Players need their own game files. The source ZIP is for developers.
+## Kestrel 3.7.5 · Optional KXR setup
+
+KXR brings Kestrel’s pipeline preparation to the Ryuki runtime with variable frame generation and selectable storage. **KXR 1.1 is a prerelease.** You can try it alongside your current Kestrel installation.
+
+If your Kestrel launcher checks this repository for updates, choose **Update to v3.7.5**. The update opens a choice. **Keep Kestrel** exits without downloading KXR. **Download KXR** fetches the 1.1 installer from its own repository and checks its SHA-256. Select **Open KXR Setup** to continue. Keep the separate KXR folder and select your game folder on first launch. Import saves only if you want to.
+
+The update leaves your Kestrel version, settings, saves and cache in place. Your old launcher may offer the update again. If it has no update button, use the direct link above. KXR checks its own stable releases for future updates.
+
+For the small update program and build instructions see [kxr-offer](kxr-offer/).
+
+## Earlier Kestrel releases
 
 ## What changed in 3.6
 
@@ -35,7 +45,7 @@ Select **Kestrel Preset** in Setup or Settings and confirm your display resoluti
 
 Kestrel is a Windows launcher and Xbox Series translation runtime for users with their own game files. This release focuses on AMD Radeon systems.
 
-**[Download Kestrel-Setup.exe](https://github.com/AGVibecoder/Kestrel/releases/latest/download/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
+**[Download classic Kestrel 3.7.2](https://github.com/AGVibecoder/Kestrel/releases/download/v3.7.2/Kestrel-Setup.exe)** · [Release history](https://github.com/AGVibecoder/Kestrel/releases) · [Credits](CREDITS.md)
 
 ## New in 3.1
 
